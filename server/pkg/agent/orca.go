@@ -101,6 +101,7 @@ type orcaWorktreeShowOutput struct {
 	Result struct {
 		Worktree struct {
 			ID      string `json:"id"`
+			RepoID  string `json:"repoId"`
 			Path    string `json:"path"`
 			Address struct {
 				Worktree string `json:"worktree"`
@@ -129,6 +130,21 @@ type orcaRepoAddOutput struct {
 	} `json:"error"`
 }
 
+type orcaRepoListOutput struct {
+	ID     string `json:"id"`
+	OK     bool   `json:"ok"`
+	Result struct {
+		Repos []struct {
+			ID   string `json:"id"`
+			Path string `json:"path"`
+		} `json:"repos"`
+	} `json:"result"`
+	Error *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 func extractOrcaWorktreeSelector(out orcaWorktreeShowOutput, defaultPath string) string {
 	if out.Result.Worktree.Address.Worktree != "" {
 		return out.Result.Worktree.Address.Worktree
@@ -141,10 +157,11 @@ func extractOrcaWorktreeSelector(out orcaWorktreeShowOutput, defaultPath string)
 
 // resolveOrcaWorktreeSelector ensures the target directory is known to Orca
 // as an active worktree and returns a selector recognized by `orca agent launch`.
-// If the directory has not been registered yet, it auto-registers it with `orca repo add`.
-func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg Config) (string, error) {
+// If the directory has not been registered yet, it auto-registers it with `orca repo add`
+// and returns a cleanup function to remove the newly created setup upon run completion.
+func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg Config) (string, func(), error) {
 	if cwd == "" {
-		return "", nil
+		return "", nil, nil
 	}
 	cleanCwd := filepath.Clean(cwd)
 
@@ -152,7 +169,7 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 	cached, ok := orcaWorktreeCache[cleanCwd]
 	orcaWorktreeCacheMu.RUnlock()
 	if ok && cached != "" {
-		return cached, nil
+		return cached, nil, nil
 	}
 
 	// 1. Probe if cwd directly matches an active Orca worktree
@@ -164,7 +181,7 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 		orcaWorktreeCacheMu.Lock()
 		orcaWorktreeCache[cleanCwd] = selector
 		orcaWorktreeCacheMu.Unlock()
-		return selector, nil
+		return selector, nil, nil
 	}
 
 	// 1b. If cleanCwd is inside a git repo or directory tree, probe its git root
@@ -177,7 +194,7 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 			orcaWorktreeCacheMu.Lock()
 			orcaWorktreeCache[cleanCwd] = selector
 			orcaWorktreeCacheMu.Unlock()
-			return selector, nil
+			return selector, nil, nil
 		}
 	}
 
@@ -213,13 +230,40 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 			orcaWorktreeCache[targetDir] = selector
 		}
 		orcaWorktreeCacheMu.Unlock()
-		return selector, nil
+
+		setupID := addOut.Result.Repo.ID
+		if setupID == "" {
+			setupID = reShowOut.Result.Worktree.RepoID
+		}
+		if setupID == "" && strings.Contains(reShowOut.Result.Worktree.ID, "::") {
+			setupID = strings.SplitN(reShowOut.Result.Worktree.ID, "::", 2)[0]
+		}
+		var cleanup func()
+		if setupID != "" {
+			var cleanupOnce sync.Once
+			cleanup = func() {
+				cleanupOnce.Do(func() {
+					cleanCtx, cancelClean := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancelClean()
+					delCmd := cfg.commandAt(execPath).exec(cleanCtx, "project", "setup-delete", "--setup", setupID, "--force", "--json")
+					_, _ = outputOwned(delCmd, cfg.Logger)
+
+					orcaWorktreeCacheMu.Lock()
+					delete(orcaWorktreeCache, cleanCwd)
+					if targetDir != cleanCwd {
+						delete(orcaWorktreeCache, targetDir)
+					}
+					orcaWorktreeCacheMu.Unlock()
+				})
+			}
+		}
+		return selector, cleanup, nil
 	}
 
 	if reShowOut.Error != nil && reShowOut.Error.Code != "" {
-		return "", fmt.Errorf("orca worktree selector failed for %q (%s): %s", cleanCwd, reShowOut.Error.Code, reShowOut.Error.Message)
+		return "", nil, fmt.Errorf("orca worktree selector failed for %q (%s): %s", cleanCwd, reShowOut.Error.Code, reShowOut.Error.Message)
 	}
-	return "", fmt.Errorf("orca worktree selector failed for %q: selector_not_found", cleanCwd)
+	return "", nil, fmt.Errorf("orca worktree selector failed for %q: selector_not_found", cleanCwd)
 }
 
 func buildOrcaLaunchArgs(prompt string, opts ExecOptions, worktreeSelector ...string) []string {
@@ -285,13 +329,15 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	runCtx, cancel := runContext(ctx, timeout)
 
 	var worktreeSelector string
+	var worktreeCleanup func()
 	if opts.Cwd != "" {
-		selector, selErr := resolveOrcaWorktreeSelector(runCtx, execPath, opts.Cwd, b.cfg)
+		selector, cleanup, selErr := resolveOrcaWorktreeSelector(runCtx, execPath, opts.Cwd, b.cfg)
 		if selErr != nil {
 			cancel()
 			return nil, selErr
 		}
 		worktreeSelector = selector
+		worktreeCleanup = cleanup
 	}
 
 	launchArgs := buildOrcaLaunchArgs(prompt, opts, worktreeSelector)
@@ -308,6 +354,9 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
 		cancel()
+		if worktreeCleanup != nil {
+			worktreeCleanup()
+		}
 		return nil, fmt.Errorf("orca stdout pipe: %w", err)
 	}
 
@@ -316,6 +365,9 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 
 	if err := sess.Start(runCtx, b.cfg.Logger); err != nil {
 		cancel()
+		if worktreeCleanup != nil {
+			worktreeCleanup()
+		}
 		return nil, fmt.Errorf("start orca agent launch: %w", err)
 	}
 
@@ -326,6 +378,16 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		defer cancel()
 		defer close(msgCh)
 		defer close(resCh)
+		if worktreeCleanup != nil {
+			defer worktreeCleanup()
+		}
+
+		finish := func(r Result) {
+			if worktreeCleanup != nil {
+				worktreeCleanup()
+			}
+			resCh <- r
+		}
 
 		startTime := time.Now()
 		var launchOut orcaLaunchOutput
@@ -337,11 +399,11 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if errText == "" {
 				errText = fmt.Sprintf("decode launch json: %v", decErr)
 			}
-			resCh <- Result{
+			finish(Result{
 				Status:     "failed",
 				Error:      errText,
 				DurationMs: time.Since(startTime).Milliseconds(),
-			}
+			})
 			return
 		}
 
@@ -352,11 +414,11 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			} else if waitErr != nil {
 				msg = fmt.Sprintf("orca launch failed: %v", waitErr)
 			}
-			resCh <- Result{
+			finish(Result{
 				Status:     "failed",
 				Error:      msg,
 				DurationMs: time.Since(startTime).Milliseconds(),
-			}
+			})
 			return
 		}
 
@@ -384,12 +446,12 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		for i := 0; i < maxPolls; i++ {
 			select {
 			case <-runCtx.Done():
-				resCh <- Result{
+				finish(Result{
 					Status:     "cancelled",
 					SessionID:  sessionID,
 					Output:     finalOutput,
 					DurationMs: time.Since(startTime).Milliseconds(),
-				}
+				})
 				return
 			case <-time.After(readInterval):
 			}
@@ -431,12 +493,12 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		}
 
 		if terminalState == "done" {
-			resCh <- Result{
+			finish(Result{
 				Status:     "completed",
 				Output:     finalOutput,
 				SessionID:  sessionID,
 				DurationMs: time.Since(startTime).Milliseconds(),
-			}
+			})
 			return
 		}
 
@@ -445,23 +507,23 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if finalOutput != "" {
 				errMsg = finalOutput
 			}
-			resCh <- Result{
+			finish(Result{
 				Status:     "failed",
 				Output:     finalOutput,
 				Error:      errMsg,
 				SessionID:  sessionID,
 				DurationMs: time.Since(startTime).Milliseconds(),
-			}
+			})
 			return
 		}
 
-		resCh <- Result{
+		finish(Result{
 			Status:     "timeout",
 			Output:     finalOutput,
 			Error:      "orca agent session did not reach terminal state within timeout",
 			SessionID:  sessionID,
 			DurationMs: time.Since(startTime).Milliseconds(),
-		}
+		})
 	}()
 
 	return &Session{

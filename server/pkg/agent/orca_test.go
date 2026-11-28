@@ -511,3 +511,127 @@ exit 1
 		t.Errorf("expected status 'timeout' or 'cancelled', got %q", finalResult.Status)
 	}
 }
+
+func TestOrcaWorktreeAutoRegisterAndCleanup(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+	repoAddedFile := filepath.Join(tmpDir, "repo_added")
+	setupDeletedFile := filepath.Join(tmpDir, "setup_deleted")
+
+	registeredDir := filepath.Join(tmpDir, "registered-dir")
+	_ = os.MkdirAll(registeredDir, 0755)
+	autoDir := filepath.Join(tmpDir, "auto-register-dir")
+	_ = os.MkdirAll(autoDir, 0755)
+
+	script := `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "launch" ]; then
+  echo '{"id":"launch-1","ok":true,"result":{"outcome":{"kind":"structured","sessionId":"session-auto-123"}}}'
+  exit 0
+fi
+
+if [ "$1" = "agent" ] && [ "$2" = "read" ]; then
+  echo '{"id":"read-1","ok":true,"result":{"orcaSessionId":"session-auto-123","state":"done","entries":[{"role":"assistant","text":"ok"}]}}'
+  exit 0
+fi
+
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      *registered-dir*)
+        echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-registered","repoId":"repo-registered","address":{"worktree":"identity:wt2:local:registered"}}}}'
+        exit 0
+        ;;
+      *auto-register-dir*)
+        if [ -f "` + repoAddedFile + `" ]; then
+          echo '{"id":"wt-2","ok":true,"result":{"worktree":{"id":"wt-auto-123","repoId":"repo-auto-123","address":{"worktree":"identity:wt2:local:testauto"}}}}'
+          exit 0
+        fi
+        ;;
+    esac
+  done
+  echo '{"id":"wt-err","ok":false,"error":{"code":"selector_not_found","message":"not found"}}'
+  exit 0
+fi
+
+if [ "$1" = "repo" ] && [ "$2" = "add" ]; then
+  touch "` + repoAddedFile + `"
+  echo '{"id":"add-1","ok":true,"result":{"repo":{"id":"repo-auto-123","path":"` + autoDir + `","kind":"folder"}}}'
+  exit 0
+fi
+
+if [ "$1" = "project" ] && [ "$2" = "setup-delete" ]; then
+  touch "` + setupDeletedFile + `"
+  echo '{"id":"del-1","ok":true,"result":{"setup":{"id":"repo-auto-123"}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+
+	cfg := Config{
+		ExecutablePath: fakeOrca,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Existing pre-registered directory must return nil cleanup (ownership preserved)
+	regSelector, regCleanup, err := resolveOrcaWorktreeSelector(ctx, fakeOrca, registeredDir, cfg)
+	if err != nil {
+		t.Fatalf("resolveOrcaWorktreeSelector failed for registeredDir: %v", err)
+	}
+	if regSelector != "identity:wt2:local:registered" {
+		t.Errorf("expected identity:wt2:local:registered, got %q", regSelector)
+	}
+	if regCleanup != nil {
+		t.Errorf("expected nil cleanup for pre-registered directory, got non-nil")
+	}
+
+	// 2. Unregistered directory auto-registers, returns non-nil cleanup
+	autoSelector, autoCleanup, err := resolveOrcaWorktreeSelector(ctx, fakeOrca, autoDir, cfg)
+	if err != nil {
+		t.Fatalf("resolveOrcaWorktreeSelector failed for autoDir: %v", err)
+	}
+	if autoSelector != "identity:wt2:local:testauto" {
+		t.Errorf("expected identity:wt2:local:testauto, got %q", autoSelector)
+	}
+	if autoCleanup == nil {
+		t.Fatalf("expected non-nil cleanup for dynamically registered directory, got nil")
+	}
+
+	// Calling cleanup triggers project setup-delete
+	autoCleanup()
+	if _, err := os.Stat(setupDeletedFile); err != nil {
+		t.Fatalf("expected setup-delete to be invoked by cleanup, but file not found: %v", err)
+	}
+
+	// Verify idempotency (calling cleanup second time does not fail)
+	autoCleanup()
+
+	// Reset state for Execute test
+	_ = os.Remove(setupDeletedFile)
+	_ = os.Remove(repoAddedFile)
+	orcaWorktreeCacheMu.Lock()
+	delete(orcaWorktreeCache, autoDir)
+	orcaWorktreeCacheMu.Unlock()
+
+	backend := &orcaBackend{cfg: cfg}
+	sess, err := backend.Execute(ctx, "execute test", ExecOptions{
+		Cwd:     autoDir,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("backend.Execute failed: %v", err)
+	}
+
+	finalRes := <-sess.Result
+	if finalRes.Status != "completed" {
+		t.Fatalf("expected completed status, got %s (err: %s)", finalRes.Status, finalRes.Error)
+	}
+
+	// Execute must automatically invoke cleanup on completion
+	if _, err := os.Stat(setupDeletedFile); err != nil {
+		t.Fatalf("expected Execute to trigger automatic setup-delete, but file not found: %v", err)
+	}
+}
