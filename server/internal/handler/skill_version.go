@@ -251,6 +251,25 @@ func (h *Handler) RestoreSkillVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to record skill version")
 		return
 	}
+	var hasPromptGov bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, skill.ID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+		nextPV, err := qtx.NextPromptVersion(r.Context(), db.NextPromptVersionParams{Scope: "skill", ScopeID: skill.ID})
+		if err == nil {
+			_, _ = qtx.CreatePromptVersion(r.Context(), db.CreatePromptVersionParams{
+				WorkspaceID:   skill.WorkspaceID,
+				Scope:         "skill",
+				ScopeID:       skill.ID,
+				Version:       nextPV,
+				Content:       v.Content,
+				ContentSha256: sha256Hex(v.Content),
+				Source:        "revert",
+				SourceVersion: pgtype.Int4{Int32: version, Valid: true},
+				ChangeNote:    "恢复至历史版本 v" + strconv.Itoa(int(version)),
+				AuthorUserID:  parseUUID(userID),
+				GateResult:    []byte("[]"),
+			})
+		}
+	}
 	var restoredVersion int32
 	if err := tx.QueryRow(r.Context(), `SELECT MAX(version) FROM skill_version WHERE skill_id = $1`, skill.ID).Scan(&restoredVersion); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read restored version")

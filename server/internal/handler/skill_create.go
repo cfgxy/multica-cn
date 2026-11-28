@@ -67,6 +67,9 @@ func createSkillWithFilesInTx(ctx context.Context, tx pgx.Tx, qtx *db.Queries, i
 	if err := appendSkillVersion(ctx, tx, skill.ID, input.CreatorID, "create", nil); err != nil {
 		return SkillWithFilesResponse{}, err
 	}
+	if err := seedPromptVersionV1(ctx, qtx, promptVersionScopeSkill, skill.WorkspaceID, skill.ID, skill.Content); err != nil {
+		return SkillWithFilesResponse{}, err
+	}
 
 	return SkillWithFilesResponse{
 		SkillResponse: skillToResponse(skill),

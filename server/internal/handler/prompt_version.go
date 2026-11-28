@@ -716,6 +716,35 @@ func (h *Handler) commitPromptGovernanceVersion(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	if scope == promptVersionScopeSkill && pw.source == "revert" && pw.sourceVer != nil {
+		var filesJSON []byte
+		err := tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND (version = $2 OR content = $3) ORDER BY (version = $2) DESC, version DESC LIMIT 1`,
+			scopeID, *pw.sourceVer, pw.content).Scan(&filesJSON)
+		if err == nil {
+			var files []SkillVersionFile
+			if err := json.Unmarshal(filesJSON, &files); err == nil {
+				if err := qtx.DeleteSkillFilesBySkill(ctx, scopeID); err != nil {
+					slog.Error("failed to delete skill files on prompt version revert", append(logger.RequestAttrs(r), "error", err)...)
+					writeError(w, http.StatusInternalServerError, "failed to restore skill files")
+					return
+				}
+				for _, f := range files {
+					_, err := qtx.UpsertSkillFile(ctx, db.UpsertSkillFileParams{
+						SkillID: scopeID,
+						Path:    sanitizeNullBytes(f.Path),
+						Content: sanitizeNullBytes(f.Content),
+					})
+					if err != nil {
+						slog.Error("failed to restore skill file on prompt version revert", append(logger.RequestAttrs(r), "error", err)...)
+						writeError(w, http.StatusInternalServerError, "failed to restore skill files")
+						return
+					}
+				}
+				_ = appendSkillVersion(ctx, tx, scopeID, authorUUID, "restore", pw.sourceVer)
+			}
+		}
+	}
+
 	// Rollback audit hook (RUYI-305): a switch/rollback write marks every
 	// enacted legislation proposal on this carrier as rolled back, in the
 	// same transaction — the proposal line's audit trail stays bound to the
