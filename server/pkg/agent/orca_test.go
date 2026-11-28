@@ -612,9 +612,7 @@ exit 1
 	// Reset state for Execute test
 	_ = os.Remove(setupDeletedFile)
 	_ = os.Remove(repoAddedFile)
-	orcaWorktreeCacheMu.Lock()
-	delete(orcaWorktreeCache, autoDir)
-	orcaWorktreeCacheMu.Unlock()
+	resetOrcaWorktreeStateForTest()
 
 	backend := &orcaBackend{cfg: cfg}
 	sess, err := backend.Execute(ctx, "execute test", ExecOptions{
@@ -633,5 +631,133 @@ exit 1
 	// Execute must automatically invoke cleanup on completion
 	if _, err := os.Stat(setupDeletedFile); err != nil {
 		t.Fatalf("expected Execute to trigger automatic setup-delete, but file not found: %v", err)
+	}
+}
+
+func TestOrcaWorktreeConcurrencyLease(t *testing.T) {
+	resetOrcaWorktreeStateForTest()
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+	repoActiveFile := filepath.Join(tmpDir, "repo_active")
+	repoAddTotalFile := filepath.Join(tmpDir, "repo_add_total")
+	setupDeleteCountFile := filepath.Join(tmpDir, "setup_delete_count")
+	autoDir := filepath.Join(tmpDir, "auto-dir")
+	_ = os.MkdirAll(autoDir, 0755)
+
+	script := `#!/bin/sh
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  if [ -f "` + repoActiveFile + `" ]; then
+    echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-100","repoId":"repo-100","address":{"worktree":"identity:wt2:local:testconcurrent"}}}}'
+    exit 0
+  fi
+  echo '{"id":"wt-err","ok":false,"error":{"code":"selector_not_found","message":"not found"}}'
+  exit 0
+fi
+
+if [ "$1" = "repo" ] && [ "$2" = "add" ]; then
+  touch "` + repoActiveFile + `"
+  echo 1 >> "` + repoAddTotalFile + `"
+  echo '{"id":"add-1","ok":true,"result":{"repo":{"id":"repo-100","path":"` + autoDir + `","kind":"folder"}}}'
+  exit 0
+fi
+
+if [ "$1" = "project" ] && [ "$2" = "setup-delete" ]; then
+  rm -f "` + repoActiveFile + `"
+  echo 1 >> "` + setupDeleteCountFile + `"
+  echo '{"id":"del-1","ok":true,"result":{"setup":{"id":"repo-100"}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+	cfg := Config{ExecutablePath: fakeOrca}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	readLines := func(path string) int {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return 0
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		count := 0
+		for _, l := range lines {
+			if strings.TrimSpace(l) != "" {
+				count++
+			}
+		}
+		return count
+	}
+
+	// 1. Run A resolves selector, triggers dynamic registration
+	selA, cleanupA, err := resolveOrcaWorktreeSelector(ctx, fakeOrca, autoDir, cfg)
+	if err != nil {
+		t.Fatalf("resolveOrcaWorktreeSelector failed for Run A: %v", err)
+	}
+	if selA != "identity:wt2:local:testconcurrent" {
+		t.Errorf("expected identity:wt2:local:testconcurrent, got %q", selA)
+	}
+	if cleanupA == nil {
+		t.Fatalf("expected non-nil cleanup for Run A")
+	}
+	if cnt := readLines(repoAddTotalFile); cnt != 1 {
+		t.Fatalf("expected 1 repo add, got %d", cnt)
+	}
+
+	// 2. Run B concurrently resolves selector on the same directory:
+	// must get the same selector and its own non-nil cleanup lease, without re-adding repo
+	selB, cleanupB, err := resolveOrcaWorktreeSelector(ctx, fakeOrca, autoDir, cfg)
+	if err != nil {
+		t.Fatalf("resolveOrcaWorktreeSelector failed for Run B: %v", err)
+	}
+	if selB != selA {
+		t.Errorf("expected Run B to match Run A selector %q, got %q", selA, selB)
+	}
+	if cleanupB == nil {
+		t.Fatalf("expected non-nil cleanup for Run B")
+	}
+	if cnt := readLines(repoAddTotalFile); cnt != 1 {
+		t.Fatalf("expected repo add count to stay 1, got %d", cnt)
+	}
+
+	// 3. Run A finishes and releases its lease: setup must NOT be deleted because Run B still holds it
+	cleanupA()
+	if cnt := readLines(setupDeleteCountFile); cnt != 0 {
+		t.Fatalf("setup was deleted prematurely while Run B still holds lease (del count: %d)", cnt)
+	}
+
+	// Calling cleanupA again (idempotent)
+	cleanupA()
+	if cnt := readLines(setupDeleteCountFile); cnt != 0 {
+		t.Fatalf("idempotent cleanupA called setup-delete (del count: %d)", cnt)
+	}
+
+	// 4. Run B finishes and releases its lease: last holder released, setup-delete MUST be called now
+	cleanupB()
+	if cnt := readLines(setupDeleteCountFile); cnt != 1 {
+		t.Fatalf("expected exactly 1 setup-delete after all leases released, got %d", cnt)
+	}
+
+	// Calling cleanupB again (idempotent)
+	cleanupB()
+	if cnt := readLines(setupDeleteCountFile); cnt != 1 {
+		t.Fatalf("expected setup-delete count to remain 1, got %d", cnt)
+	}
+
+	// 5. Subsequent Run C arrives on the now-cleared directory: registers a fresh lease cleanly
+	selC, cleanupC, err := resolveOrcaWorktreeSelector(ctx, fakeOrca, autoDir, cfg)
+	if err != nil {
+		t.Fatalf("resolveOrcaWorktreeSelector failed for Run C: %v", err)
+	}
+	if selC != selA {
+		t.Errorf("expected Run C selector %q, got %q", selA, selC)
+	}
+	if cnt := readLines(repoAddTotalFile); cnt != 2 {
+		t.Fatalf("expected repo add count 2 for fresh lease, got %d", cnt)
+	}
+	cleanupC()
+	if cnt := readLines(setupDeleteCountFile); cnt != 2 {
+		t.Fatalf("expected setup-delete count 2 after Run C releases, got %d", cnt)
 	}
 }

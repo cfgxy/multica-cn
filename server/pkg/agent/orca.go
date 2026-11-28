@@ -90,10 +90,53 @@ func isGitWorkspace(path string) bool {
 	return findEnclosingGitRoot(path) != ""
 }
 
+type orcaDynamicLease struct {
+	setupID   string
+	selector  string
+	targetDir string
+	paths     map[string]bool
+	refCount  int
+}
+
 var (
-	orcaWorktreeCacheMu sync.RWMutex
-	orcaWorktreeCache   = make(map[string]string)
+	orcaWorktreeMu         sync.Mutex
+	orcaPreRegisteredCache = make(map[string]string)
+	orcaDynamicLeases      = make(map[string]*orcaDynamicLease)
 )
+
+func resetOrcaWorktreeStateForTest() {
+	orcaWorktreeMu.Lock()
+	defer orcaWorktreeMu.Unlock()
+	orcaPreRegisteredCache = make(map[string]string)
+	orcaDynamicLeases = make(map[string]*orcaDynamicLease)
+}
+
+func createLeaseRelease(lease *orcaDynamicLease, execPath string, cfg Config) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			orcaWorktreeMu.Lock()
+			defer orcaWorktreeMu.Unlock()
+
+			lease.refCount--
+			if lease.refCount > 0 {
+				return
+			}
+
+			delete(orcaDynamicLeases, lease.targetDir)
+			for p := range lease.paths {
+				delete(orcaDynamicLeases, p)
+			}
+
+			if lease.setupID != "" {
+				cleanCtx, cancelClean := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancelClean()
+				delCmd := cfg.commandAt(execPath).exec(cleanCtx, "project", "setup-delete", "--setup", lease.setupID, "--force", "--json")
+				_, _ = outputOwned(delCmd, cfg.Logger)
+			}
+		})
+	}
+}
 
 type orcaWorktreeShowOutput struct {
 	ID     string `json:"id"`
@@ -158,51 +201,66 @@ func extractOrcaWorktreeSelector(out orcaWorktreeShowOutput, defaultPath string)
 // resolveOrcaWorktreeSelector ensures the target directory is known to Orca
 // as an active worktree and returns a selector recognized by `orca agent launch`.
 // If the directory has not been registered yet, it auto-registers it with `orca repo add`
-// and returns a cleanup function to remove the newly created setup upon run completion.
+// and returns a reference-counted cleanup lease function to remove the newly created setup
+// when all concurrent runs on the directory have completed.
 func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg Config) (string, func(), error) {
 	if cwd == "" {
 		return "", nil, nil
 	}
 	cleanCwd := filepath.Clean(cwd)
 
-	orcaWorktreeCacheMu.RLock()
-	cached, ok := orcaWorktreeCache[cleanCwd]
-	orcaWorktreeCacheMu.RUnlock()
-	if ok && cached != "" {
-		return cached, nil, nil
+	targetDir := cleanCwd
+	if gitRoot := findEnclosingGitRoot(cleanCwd); gitRoot != "" {
+		targetDir = gitRoot
 	}
 
-	// 1. Probe if cwd directly matches an active Orca worktree
+	orcaWorktreeMu.Lock()
+	defer orcaWorktreeMu.Unlock()
+
+	// 1. Check if there is an active dynamic lease for targetDir or cleanCwd
+	if lease, ok := orcaDynamicLeases[targetDir]; ok {
+		lease.refCount++
+		lease.paths[cleanCwd] = true
+		return lease.selector, createLeaseRelease(lease, execPath, cfg), nil
+	}
+	if lease, ok := orcaDynamicLeases[cleanCwd]; ok {
+		lease.refCount++
+		return lease.selector, createLeaseRelease(lease, execPath, cfg), nil
+	}
+
+	// 2. Check if cleanCwd or targetDir is already known as a pre-registered worktree
+	if sel, ok := orcaPreRegisteredCache[cleanCwd]; ok && sel != "" {
+		return sel, nil, nil
+	}
+	if sel, ok := orcaPreRegisteredCache[targetDir]; ok && sel != "" {
+		orcaPreRegisteredCache[cleanCwd] = sel
+		return sel, nil, nil
+	}
+
+	// 3. Probe if cleanCwd directly matches an active Orca worktree
 	showCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+cleanCwd, "--json")
 	showBytes, _ := outputOwned(showCmd, cfg.Logger)
 	var showOut orcaWorktreeShowOutput
 	if err := json.Unmarshal(showBytes, &showOut); err == nil && showOut.OK {
 		selector := extractOrcaWorktreeSelector(showOut, cleanCwd)
-		orcaWorktreeCacheMu.Lock()
-		orcaWorktreeCache[cleanCwd] = selector
-		orcaWorktreeCacheMu.Unlock()
+		orcaPreRegisteredCache[cleanCwd] = selector
 		return selector, nil, nil
 	}
 
-	// 1b. If cleanCwd is inside a git repo or directory tree, probe its git root
-	if gitRoot := findEnclosingGitRoot(cleanCwd); gitRoot != "" && gitRoot != cleanCwd {
-		rootShowCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+gitRoot, "--json")
+	// 3b. If cleanCwd is inside a git repo or directory tree, probe its git root
+	if targetDir != cleanCwd {
+		rootShowCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+targetDir, "--json")
 		rootBytes, _ := outputOwned(rootShowCmd, cfg.Logger)
 		var rootShowOut orcaWorktreeShowOutput
 		if err := json.Unmarshal(rootBytes, &rootShowOut); err == nil && rootShowOut.OK {
-			selector := extractOrcaWorktreeSelector(rootShowOut, gitRoot)
-			orcaWorktreeCacheMu.Lock()
-			orcaWorktreeCache[cleanCwd] = selector
-			orcaWorktreeCacheMu.Unlock()
+			selector := extractOrcaWorktreeSelector(rootShowOut, targetDir)
+			orcaPreRegisteredCache[cleanCwd] = selector
+			orcaPreRegisteredCache[targetDir] = selector
 			return selector, nil, nil
 		}
 	}
 
-	// 2. Auto-register only if not found in active worktrees
-	targetDir := cleanCwd
-	if gitRoot := findEnclosingGitRoot(cleanCwd); gitRoot != "" {
-		targetDir = gitRoot
-	}
+	// 4. Auto-register only if not found in active worktrees
 	kind := "folder"
 	if isGitWorkspace(targetDir) {
 		kind = "git"
@@ -218,18 +276,12 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 		}
 	}
 
-	// 3. Re-verify after registration
+	// 5. Re-verify after registration
 	reShowCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+targetDir, "--json")
 	reShowBytes, _ := outputOwned(reShowCmd, cfg.Logger)
 	var reShowOut orcaWorktreeShowOutput
 	if err := json.Unmarshal(reShowBytes, &reShowOut); err == nil && reShowOut.OK {
 		selector := extractOrcaWorktreeSelector(reShowOut, targetDir)
-		orcaWorktreeCacheMu.Lock()
-		orcaWorktreeCache[cleanCwd] = selector
-		if targetDir != cleanCwd {
-			orcaWorktreeCache[targetDir] = selector
-		}
-		orcaWorktreeCacheMu.Unlock()
 
 		setupID := addOut.Result.Repo.ID
 		if setupID == "" {
@@ -238,26 +290,20 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 		if setupID == "" && strings.Contains(reShowOut.Result.Worktree.ID, "::") {
 			setupID = strings.SplitN(reShowOut.Result.Worktree.ID, "::", 2)[0]
 		}
-		var cleanup func()
-		if setupID != "" {
-			var cleanupOnce sync.Once
-			cleanup = func() {
-				cleanupOnce.Do(func() {
-					cleanCtx, cancelClean := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancelClean()
-					delCmd := cfg.commandAt(execPath).exec(cleanCtx, "project", "setup-delete", "--setup", setupID, "--force", "--json")
-					_, _ = outputOwned(delCmd, cfg.Logger)
 
-					orcaWorktreeCacheMu.Lock()
-					delete(orcaWorktreeCache, cleanCwd)
-					if targetDir != cleanCwd {
-						delete(orcaWorktreeCache, targetDir)
-					}
-					orcaWorktreeCacheMu.Unlock()
-				})
-			}
+		lease := &orcaDynamicLease{
+			setupID:   setupID,
+			selector:  selector,
+			targetDir: targetDir,
+			paths:     map[string]bool{cleanCwd: true, targetDir: true},
+			refCount:  1,
 		}
-		return selector, cleanup, nil
+		orcaDynamicLeases[targetDir] = lease
+		if cleanCwd != targetDir {
+			orcaDynamicLeases[cleanCwd] = lease
+		}
+
+		return selector, createLeaseRelease(lease, execPath, cfg), nil
 	}
 
 	if reShowOut.Error != nil && reShowOut.Error.Code != "" {

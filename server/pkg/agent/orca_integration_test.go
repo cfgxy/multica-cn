@@ -57,34 +57,45 @@ func TestOrcaResolveWorktreeSelectorIntegration(t *testing.T) {
 		t.Fatalf("expected non-nil cleanup function for auto-registered temp dir %s", cleanTmp)
 	}
 
-	// Ensure cleanup is executed and baseline is restored when test completes
-	t.Cleanup(func() {
-		cleanup()
-		afterCleanup := queryOrcaRepoPaths(t, execPath, cfg)
-		if len(afterCleanup) != len(baselineRepos) {
-			t.Errorf("baseline repo count mismatch after cleanup: expected %d, got %d (%v vs %v)",
-				len(baselineRepos), len(afterCleanup), baselineRepos, afterCleanup)
-		}
-		for _, p := range afterCleanup {
-			if p == cleanTmp {
-				t.Errorf("temp dir %s still found in orca repos after cleanup", cleanTmp)
-			}
-		}
-	})
-
-	// 2. Subsequent call should hit cache and return nil cleanup
-	cachedSelector, secondCleanup, err := resolveOrcaWorktreeSelector(ctx, execPath, cleanTmp, cfg)
+	// 2. Concurrent Run B acquires lease on the same directory
+	selectorB, cleanupB, err := resolveOrcaWorktreeSelector(ctx, execPath, cleanTmp, cfg)
 	if err != nil {
 		t.Fatalf("second resolveOrcaWorktreeSelector call failed: %v", err)
 	}
-	if cachedSelector != selector {
-		t.Errorf("expected cached selector %q, got %q", selector, cachedSelector)
+	if selectorB != selector {
+		t.Errorf("expected Run B selector %q to match Run A %q", selector, selectorB)
 	}
-	if secondCleanup != nil {
-		t.Errorf("expected nil cleanup on cached selector lookup, got non-nil")
+	if cleanupB == nil {
+		t.Fatalf("expected non-nil cleanup for concurrent Run B lease holder")
 	}
 
-	// 3. Negative case: non-existent inaccessible path returns error and nil cleanup
+	// Verify repo is currently registered in Orca
+	duringLease := queryOrcaRepoPaths(t, execPath, cfg)
+	if len(duringLease) != len(baselineRepos)+1 {
+		t.Fatalf("expected repo count %d during lease, got %d", len(baselineRepos)+1, len(duringLease))
+	}
+
+	// 3. Run A releases its lease: setup must NOT be deleted yet because Run B still holds it
+	cleanup()
+	afterReleaseA := queryOrcaRepoPaths(t, execPath, cfg)
+	if len(afterReleaseA) != len(baselineRepos)+1 {
+		t.Errorf("setup was deleted prematurely when Run A released while Run B still holds lease: %v", afterReleaseA)
+	}
+
+	// 4. Run B releases its lease: setup must now be deleted and baseline restored
+	cleanupB()
+	afterReleaseB := queryOrcaRepoPaths(t, execPath, cfg)
+	if len(afterReleaseB) != len(baselineRepos) {
+		t.Errorf("expected baseline repo count %d after Run B released, got %d (%v)",
+			len(baselineRepos), len(afterReleaseB), afterReleaseB)
+	}
+	for _, p := range afterReleaseB {
+		if p == cleanTmp {
+			t.Errorf("temp dir %s still found in orca repos after all leases released", cleanTmp)
+		}
+	}
+
+	// 5. Negative case: non-existent inaccessible path returns error and nil cleanup
 	_, negCleanup, err := resolveOrcaWorktreeSelector(ctx, execPath, "/nonexistent/inaccessible/path/that/cannot/exist", cfg)
 	if err == nil {
 		t.Errorf("expected error for nonexistent path, got nil")
