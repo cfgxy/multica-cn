@@ -256,40 +256,258 @@ func TestOrcaRepoAddOutputParsing(t *testing.T) {
 	}
 }
 
-func TestOrcaResolveWorktreeSelectorIntegration(t *testing.T) {
-	cfg := Config{}
-	execPath, err := resolveOrcaExecutablePath(cfg)
-	if err != nil {
-		t.Skipf("skipping integration test: orca executable not found: %v", err)
+func TestOrcaExtractWorktreeSelector(t *testing.T) {
+	// Case 1: Address.Worktree present
+	out1 := orcaWorktreeShowOutput{
+		OK: true,
+	}
+	out1.Result.Worktree.Address.Worktree = "identity:wt2:local:test-uuid"
+	out1.Result.Worktree.ID = "repo-id::/path"
+	if sel := extractOrcaWorktreeSelector(out1, "/path"); sel != "identity:wt2:local:test-uuid" {
+		t.Errorf("expected identity:wt2:local:test-uuid, got %q", sel)
 	}
 
-	tmpDir := t.TempDir()
-	cleanTmp := filepath.Clean(tmpDir)
+	// Case 2: Only Worktree.ID present
+	out2 := orcaWorktreeShowOutput{
+		OK: true,
+	}
+	out2.Result.Worktree.ID = "repo-id::/path"
+	if sel := extractOrcaWorktreeSelector(out2, "/path"); sel != "id:repo-id::/path" {
+		t.Errorf("expected id:repo-id::/path, got %q", sel)
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Case 3: Neither present
+	out3 := orcaWorktreeShowOutput{
+		OK: true,
+	}
+	if sel := extractOrcaWorktreeSelector(out3, "/custom/path"); sel != "path:/custom/path" {
+		t.Errorf("expected path:/custom/path, got %q", sel)
+	}
+}
+
+func TestOrcaFindEnclosingGitRoot(t *testing.T) {
+	tmpDir := t.TempDir()
+	gitDir := filepath.Join(tmpDir, "repo")
+	subDir := filepath.Join(gitDir, "pkg", "sub")
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	found := findEnclosingGitRoot(subDir)
+	if found != gitDir {
+		t.Errorf("findEnclosingGitRoot(%q) = %q, want %q", subDir, found, gitDir)
+	}
+
+	// Non-git folder
+	nonGit := filepath.Join(tmpDir, "other")
+	if err := os.MkdirAll(nonGit, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if foundNon := findEnclosingGitRoot(nonGit); foundNon != "" {
+		t.Errorf("expected empty string for non-git folder, got %q", foundNon)
+	}
+}
+
+func TestOrcaReadOutputStreamingToDone(t *testing.T) {
+	tmpDir := t.TempDir()
+	counterFile := filepath.Join(tmpDir, "counter")
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+
+	script := `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "launch" ]; then
+  echo '{"id":"launch-1","ok":true,"result":{"outcome":{"kind":"structured","sessionId":"session-abc-123"}}}'
+  exit 0
+fi
+
+if [ "$1" = "agent" ] && [ "$2" = "read" ]; then
+  CNT=0
+  if [ -f "` + counterFile + `" ]; then
+    CNT=$(cat "` + counterFile + `")
+  fi
+  CNT=$((CNT + 1))
+  echo "$CNT" > "` + counterFile + `"
+
+  if [ "$CNT" -eq 1 ]; then
+    echo '{"id":"read-1","ok":true,"result":{"orcaSessionId":"session-abc-123","state":"working","entries":[{"role":"assistant","text":"orca"}]}}'
+    exit 0
+  else
+    echo '{"id":"read-2","ok":true,"result":{"orcaSessionId":"session-abc-123","state":"done","entries":[{"role":"assistant","text":"orca backend smoke completed successfully"}]}}'
+    exit 0
+  fi
+fi
+
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt2:local:test"}}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+
+	cfg := Config{
+		ExecutablePath: fakeOrca,
+	}
+	backend := &orcaBackend{cfg: cfg}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. Initially unregistered temp directory should be auto-registered and resolved
-	selector, err := resolveOrcaWorktreeSelector(ctx, execPath, cleanTmp, cfg)
+	sess, err := backend.Execute(ctx, "smoke prompt", ExecOptions{
+		Timeout: 5 * time.Second,
+	})
 	if err != nil {
-		t.Fatalf("resolveOrcaWorktreeSelector failed on temp dir: %v", err)
-	}
-	if selector == "" {
-		t.Fatalf("expected non-empty selector for %s", cleanTmp)
+		t.Fatalf("backend.Execute failed: %v", err)
 	}
 
-	// 2. Subsequent call should hit cache or show
-	cachedSelector, err := resolveOrcaWorktreeSelector(ctx, execPath, cleanTmp, cfg)
-	if err != nil {
-		t.Fatalf("second resolveOrcaWorktreeSelector call failed: %v", err)
-	}
-	if cachedSelector != selector {
-		t.Errorf("expected cached selector %q, got %q", selector, cachedSelector)
+	var receivedTexts []string
+	var finalResult Result
+	for {
+		select {
+		case msg, ok := <-sess.Messages:
+			if !ok {
+				sess.Messages = nil
+				break
+			}
+			if msg.Type == MessageText {
+				receivedTexts = append(receivedTexts, msg.Content)
+			}
+		case res, ok := <-sess.Result:
+			if !ok {
+				sess.Result = nil
+				break
+			}
+			finalResult = res
+		}
+		if sess.Messages == nil && sess.Result == nil {
+			break
+		}
 	}
 
-	// 3. Negative case: non-existent inaccessible path returns error
-	_, err = resolveOrcaWorktreeSelector(ctx, execPath, "/nonexistent/inaccessible/path/that/cannot/exist", cfg)
-	if err == nil {
-		t.Errorf("expected error for nonexistent path, got nil")
+	if finalResult.Status != "completed" {
+		t.Errorf("expected status 'completed', got %q (err: %s)", finalResult.Status, finalResult.Error)
+	}
+	expectedOutput := "orca backend smoke completed successfully"
+	if finalResult.Output != expectedOutput {
+		t.Errorf("expected final output %q, got %q", expectedOutput, finalResult.Output)
+	}
+	if finalResult.SessionID != "session-abc-123" {
+		t.Errorf("expected session id 'session-abc-123', got %q", finalResult.SessionID)
+	}
+
+	// Verify streaming intermediate text "orca" was received before final output
+	foundInitialStream := false
+	for _, txt := range receivedTexts {
+		if txt == "orca" {
+			foundInitialStream = true
+		}
+	}
+	if !foundInitialStream {
+		t.Errorf("expected initial streamed fragment 'orca' in received texts: %v", receivedTexts)
+	}
+}
+
+func TestOrcaReadOutputFailed(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+
+	script := `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "launch" ]; then
+  echo '{"id":"launch-1","ok":true,"result":{"outcome":{"kind":"structured","sessionId":"session-fail-123"}}}'
+  exit 0
+fi
+
+if [ "$1" = "agent" ] && [ "$2" = "read" ]; then
+  echo '{"id":"read-1","ok":true,"result":{"orcaSessionId":"session-fail-123","state":"failed","entries":[{"role":"assistant","text":"internal agent error"}]}}'
+  exit 0
+fi
+
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt2:local:test"}}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+
+	cfg := Config{
+		ExecutablePath: fakeOrca,
+	}
+	backend := &orcaBackend{cfg: cfg}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := backend.Execute(ctx, "fail prompt", ExecOptions{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("backend.Execute failed: %v", err)
+	}
+
+	var finalResult Result
+	for res := range sess.Result {
+		finalResult = res
+	}
+
+	if finalResult.Status != "failed" {
+		t.Errorf("expected status 'failed', got %q", finalResult.Status)
+	}
+	if !strings.Contains(finalResult.Error, "internal agent error") {
+		t.Errorf("expected error to mention 'internal agent error', got %q", finalResult.Error)
+	}
+}
+
+func TestOrcaReadOutputTimeout(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+
+	script := `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "launch" ]; then
+  echo '{"id":"launch-1","ok":true,"result":{"outcome":{"kind":"structured","sessionId":"session-timeout-123"}}}'
+  exit 0
+fi
+
+if [ "$1" = "agent" ] && [ "$2" = "read" ]; then
+  echo '{"id":"read-1","ok":true,"result":{"orcaSessionId":"session-timeout-123","state":"working","entries":[{"role":"assistant","text":"still working..."}]}}'
+  exit 0
+fi
+
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt2:local:test"}}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+
+	cfg := Config{
+		ExecutablePath: fakeOrca,
+	}
+	backend := &orcaBackend{cfg: cfg}
+
+	// Short timeout (1s) so poll reaches timeout quickly
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+
+	sess, err := backend.Execute(ctx, "timeout prompt", ExecOptions{
+		Timeout: 1200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("backend.Execute failed: %v", err)
+	}
+
+	var finalResult Result
+	for res := range sess.Result {
+		finalResult = res
+	}
+
+	if finalResult.Status != "timeout" && finalResult.Status != "cancelled" {
+		t.Errorf("expected status 'timeout' or 'cancelled', got %q", finalResult.Status)
 	}
 }

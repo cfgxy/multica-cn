@@ -70,20 +70,24 @@ func resolveOrcaExecutablePath(cfg Config) (string, error) {
 	return resolved, nil
 }
 
-func isGitWorkspace(path string) bool {
-	cur := filepath.Clean(path)
+func findEnclosingGitRoot(dir string) string {
+	curr := filepath.Clean(dir)
 	for {
-		gitPath := filepath.Join(cur, ".git")
+		gitPath := filepath.Join(curr, ".git")
 		if _, err := os.Stat(gitPath); err == nil {
-			return true
+			return curr
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur || parent == "" {
+		parent := filepath.Dir(curr)
+		if parent == curr || parent == "" {
 			break
 		}
-		cur = parent
+		curr = parent
 	}
-	return false
+	return ""
+}
+
+func isGitWorkspace(path string) bool {
+	return findEnclosingGitRoot(path) != ""
 }
 
 var (
@@ -125,6 +129,16 @@ type orcaRepoAddOutput struct {
 	} `json:"error"`
 }
 
+func extractOrcaWorktreeSelector(out orcaWorktreeShowOutput, defaultPath string) string {
+	if out.Result.Worktree.Address.Worktree != "" {
+		return out.Result.Worktree.Address.Worktree
+	}
+	if out.Result.Worktree.ID != "" {
+		return "id:" + out.Result.Worktree.ID
+	}
+	return "path:" + defaultPath
+}
+
 // resolveOrcaWorktreeSelector ensures the target directory is known to Orca
 // as an active worktree and returns a selector recognized by `orca agent launch`.
 // If the directory has not been registered yet, it auto-registers it with `orca repo add`.
@@ -141,52 +155,63 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 		return cached, nil
 	}
 
-	// 1. Probe if cwd is already an active Orca worktree
+	// 1. Probe if cwd directly matches an active Orca worktree
 	showCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+cleanCwd, "--json")
 	showBytes, _ := outputOwned(showCmd, cfg.Logger)
 	var showOut orcaWorktreeShowOutput
 	if err := json.Unmarshal(showBytes, &showOut); err == nil && showOut.OK {
-		selector := "path:" + cleanCwd
-		if showOut.Result.Worktree.Address.Worktree != "" {
-			selector = showOut.Result.Worktree.Address.Worktree
-		} else if showOut.Result.Worktree.ID != "" {
-			selector = "id:" + showOut.Result.Worktree.ID
-		}
+		selector := extractOrcaWorktreeSelector(showOut, cleanCwd)
 		orcaWorktreeCacheMu.Lock()
 		orcaWorktreeCache[cleanCwd] = selector
 		orcaWorktreeCacheMu.Unlock()
 		return selector, nil
 	}
 
-	// 2. Auto-register with orca repo add
+	// 1b. If cleanCwd is inside a git repo or directory tree, probe its git root
+	if gitRoot := findEnclosingGitRoot(cleanCwd); gitRoot != "" && gitRoot != cleanCwd {
+		rootShowCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+gitRoot, "--json")
+		rootBytes, _ := outputOwned(rootShowCmd, cfg.Logger)
+		var rootShowOut orcaWorktreeShowOutput
+		if err := json.Unmarshal(rootBytes, &rootShowOut); err == nil && rootShowOut.OK {
+			selector := extractOrcaWorktreeSelector(rootShowOut, gitRoot)
+			orcaWorktreeCacheMu.Lock()
+			orcaWorktreeCache[cleanCwd] = selector
+			orcaWorktreeCacheMu.Unlock()
+			return selector, nil
+		}
+	}
+
+	// 2. Auto-register only if not found in active worktrees
+	targetDir := cleanCwd
+	if gitRoot := findEnclosingGitRoot(cleanCwd); gitRoot != "" {
+		targetDir = gitRoot
+	}
 	kind := "folder"
-	if isGitWorkspace(cleanCwd) {
+	if isGitWorkspace(targetDir) {
 		kind = "git"
 	}
-	addCmd := cfg.commandAt(execPath).exec(ctx, "repo", "add", "--path", cleanCwd, "--kind", kind, "--json")
+	addCmd := cfg.commandAt(execPath).exec(ctx, "repo", "add", "--path", targetDir, "--kind", kind, "--json")
 	addBytes, addErr := outputOwned(addCmd, cfg.Logger)
 	var addOut orcaRepoAddOutput
 	if addErr != nil || json.Unmarshal(addBytes, &addOut) != nil || !addOut.OK {
 		if kind == "git" {
-			fallbackCmd := cfg.commandAt(execPath).exec(ctx, "repo", "add", "--path", cleanCwd, "--kind", "folder", "--json")
+			fallbackCmd := cfg.commandAt(execPath).exec(ctx, "repo", "add", "--path", targetDir, "--kind", "folder", "--json")
 			addBytes, _ = outputOwned(fallbackCmd, cfg.Logger)
 			_ = json.Unmarshal(addBytes, &addOut)
 		}
 	}
 
 	// 3. Re-verify after registration
-	reShowCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+cleanCwd, "--json")
+	reShowCmd := cfg.commandAt(execPath).exec(ctx, "worktree", "show", "--worktree", "path:"+targetDir, "--json")
 	reShowBytes, _ := outputOwned(reShowCmd, cfg.Logger)
 	var reShowOut orcaWorktreeShowOutput
 	if err := json.Unmarshal(reShowBytes, &reShowOut); err == nil && reShowOut.OK {
-		selector := "path:" + cleanCwd
-		if reShowOut.Result.Worktree.Address.Worktree != "" {
-			selector = reShowOut.Result.Worktree.Address.Worktree
-		} else if reShowOut.Result.Worktree.ID != "" {
-			selector = "id:" + reShowOut.Result.Worktree.ID
-		}
+		selector := extractOrcaWorktreeSelector(reShowOut, targetDir)
 		orcaWorktreeCacheMu.Lock()
 		orcaWorktreeCache[cleanCwd] = selector
+		if targetDir != cleanCwd {
+			orcaWorktreeCache[targetDir] = selector
+		}
 		orcaWorktreeCacheMu.Unlock()
 		return selector, nil
 	}
@@ -346,8 +371,16 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 
 		// Read output using orca agent read
 		var finalOutput string
+		var terminalState string
 		readInterval := 500 * time.Millisecond
-		maxPolls := 120 // up to 60s
+		maxPolls := 240 // up to 120s
+		if timeout > 0 {
+			calcPolls := int(timeout / readInterval)
+			if calcPolls > maxPolls {
+				maxPolls = calcPolls
+			}
+		}
+
 		for i := 0; i < maxPolls; i++ {
 			select {
 			case <-runCtx.Done():
@@ -387,14 +420,45 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				})
 			}
 
-			if readOut.Result.State == "done" || (finalOutput != "" && i > 3) {
+			if readOut.Result.State == "done" {
+				terminalState = "done"
+				break
+			}
+			if readOut.Result.State == "failed" || readOut.Result.State == "error" {
+				terminalState = "failed"
 				break
 			}
 		}
 
+		if terminalState == "done" {
+			resCh <- Result{
+				Status:     "completed",
+				Output:     finalOutput,
+				SessionID:  sessionID,
+				DurationMs: time.Since(startTime).Milliseconds(),
+			}
+			return
+		}
+
+		if terminalState == "failed" {
+			errMsg := "orca agent session failed"
+			if finalOutput != "" {
+				errMsg = finalOutput
+			}
+			resCh <- Result{
+				Status:     "failed",
+				Output:     finalOutput,
+				Error:      errMsg,
+				SessionID:  sessionID,
+				DurationMs: time.Since(startTime).Milliseconds(),
+			}
+			return
+		}
+
 		resCh <- Result{
-			Status:     "completed",
+			Status:     "timeout",
 			Output:     finalOutput,
+			Error:      "orca agent session did not reach terminal state within timeout",
 			SessionID:  sessionID,
 			DurationMs: time.Since(startTime).Milliseconds(),
 		}
