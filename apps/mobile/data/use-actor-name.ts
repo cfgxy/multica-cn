@@ -4,6 +4,7 @@ import { useWorkspaceStore } from "@/data/workspace-store";
 import { memberListOptions } from "@/data/queries/members";
 import { agentListOptions } from "@/data/queries/agents";
 import { squadListOptions } from "@/data/queries/squads";
+import { resolveAttachmentUrl } from "@/lib/attachment-url";
 import { useT } from "@/lib/use-t";
 
 /**
@@ -54,12 +55,12 @@ export function useActorLookup() {
     ): string | null => {
       if (!type || !id) return null;
       if (type === "member") {
-        return members.find((m) => m.user_id === id)?.avatar_url ?? null;
+        return resolveAttachmentUrl(members.find((m) => m.user_id === id)?.avatar_url);
       }
       if (type === "agent") {
-        return agents.find((a) => a.id === id)?.avatar_url ?? null;
+        return resolveAttachmentUrl(agents.find((a) => a.id === id)?.avatar_url);
       }
-      return squads.find((s) => s.id === id)?.avatar_url ?? null;
+      return resolveAttachmentUrl(squads.find((s) => s.id === id)?.avatar_url);
     },
     [members, agents, squads],
   );

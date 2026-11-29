@@ -25,6 +25,7 @@ import { Text } from "@/components/ui/text";
 import { Button } from "@/components/ui/button";
 import { TextField } from "@/components/ui/text-field";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { resolveAttachmentUrl } from "@/lib/attachment-url";
 import { Separator } from "@/components/ui/separator";
 import { useActionSheet, ActionSheetModal } from "@/components/ui/action-sheet";
 import { useAuthStore } from "@/data/auth-store";
@@ -199,7 +200,12 @@ export default function ProfileSettingsScreen() {
           <Pressable onPress={handleAvatarPick} disabled={uploading}>
             <Avatar alt={user?.name ?? "Your avatar"} className="size-24">
               {user?.avatar_url ? (
-                <AvatarImage source={{ uri: user.avatar_url }} />
+                <AvatarImage
+                  source={{
+                    uri:
+                      resolveAttachmentUrl(user.avatar_url) ?? user.avatar_url,
+                  }}
+                />
               ) : null}
               <AvatarFallback>
                 <Text className="text-2xl font-semibold text-muted-foreground">
