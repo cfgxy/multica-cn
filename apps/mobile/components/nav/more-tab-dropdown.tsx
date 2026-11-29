@@ -38,6 +38,7 @@ import { type ComponentProps, useMemo } from "react";
 import { Image, Platform, Pressable, View } from "react-native";
 import { Image as ExpoImage } from "expo-image";
 import { Ionicons } from "@expo/vector-icons";
+import { resolveAttachmentUrl } from "@/lib/attachment-url";
 import { router, usePathname } from "expo-router";
 import { useQuery } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -281,7 +282,10 @@ function UserCard({
     >
       {user?.avatar_url ? (
         <Image
-          source={{ uri: user.avatar_url }}
+          source={{
+            uri:
+              resolveAttachmentUrl(user.avatar_url) ?? user.avatar_url,
+          }}
           className="size-8 rounded-full bg-muted"
         />
       ) : (

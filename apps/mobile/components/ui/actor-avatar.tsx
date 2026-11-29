@@ -18,7 +18,7 @@
  * there is the agent-activity language instead (`activity` prop — running →
  * breathing, queued → grayed, none → static), so rows read one unified cue.
  */
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Image, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useColorScheme } from "nativewind";
@@ -35,6 +35,7 @@ import { useWorkspaceStore } from "@/data/workspace-store";
 import { useAgentPresence } from "@/lib/use-agent-presence";
 import type { AgentActivityState } from "@/lib/issue-agent-activity";
 import { PresenceDot } from "@/components/ui/presence-dot";
+import { resolveAttachmentUrl } from "@/lib/attachment-url";
 import { THEME } from "@/lib/theme";
 
 // `system` actors are server-side automation (state changes triggered by the
@@ -187,10 +188,16 @@ function BareAvatar({
   const emoji = rawUrl?.startsWith("emoji:")
     ? rawUrl.slice("emoji:".length).trim() || null
     : null;
+  const resolved = !emoji && rawUrl ? resolveAttachmentUrl(rawUrl) : null;
   const url =
-    !emoji && rawUrl && /^(https?:|data:|file:|asset:)/.test(rawUrl)
-      ? rawUrl
+    resolved && /^(https?:|data:|file:|asset:)/.test(resolved)
+      ? resolved
       : null;
+  const [imageError, setImageError] = useState(false);
+
+  useEffect(() => {
+    setImageError(false);
+  }, [url]);
 
   if (emoji) {
     return (
@@ -208,13 +215,14 @@ function BareAvatar({
     );
   }
 
-  if (url) {
+  if (url && !imageError) {
     return (
       <Image
         source={{ uri: url }}
         accessibilityLabel={displayName}
         style={{ width: size, height: size, borderRadius: radius }}
         className="bg-muted"
+        onError={() => setImageError(true)}
       />
     );
   }

@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { resolveAttachmentUrl } from "@/lib/attachment-url";
 import { workspaceListOptions } from "@/data/queries/workspaces";
 import { useAuthStore } from "@/data/auth-store";
 import { useWorkspaceStore } from "@/data/workspace-store";
@@ -114,7 +115,12 @@ export default function SettingsPage() {
           leading={
             <Avatar alt={user?.name ?? "User avatar"} className="size-10">
               {user?.avatar_url ? (
-                <AvatarImage source={{ uri: user.avatar_url }} />
+                <AvatarImage
+                  source={{
+                    uri:
+                      resolveAttachmentUrl(user.avatar_url) ?? user.avatar_url,
+                  }}
+                />
               ) : null}
               <AvatarFallback>
                 <Text className="text-sm font-semibold text-muted-foreground">

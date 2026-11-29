@@ -30,6 +30,9 @@ vi.mock("@/data/workspace-store", () => ({
   useWorkspaceStore: (sel: (s: unknown) => unknown) =>
     sel({ currentWorkspaceId: "ws1" }),
 }));
+vi.mock("@/data/server-store", () => ({
+  getApiUrl: () => "https://api.example.test",
+}));
 vi.mock("@/lib/use-t", () => ({ useT: mockUseT }));
 vi.mock("@/data/queries/members", () => ({
   memberListOptions: () => ({ queryKey: ["members"] }),
@@ -152,5 +155,57 @@ describe("getInitials", () => {
     expect(getInitials("Gu Xiaoyu")).toBe("GX");
     expect(getInitials("ada")).toBe("A");
     expect(getInitials("a b c d")).toBe("AB");
+  });
+});
+
+describe("getAvatarUrl", () => {
+  function useAvatarLookupWith(lists: {
+    members?: { user_id: string; avatar_url?: string | null }[];
+    agents?: { id: string; avatar_url?: string | null }[];
+    squads?: { id: string; avatar_url?: string | null }[];
+  }) {
+    mockUseQuery.mockImplementation((opts: { queryKey: string[] }) => {
+      const which = opts.queryKey[0] as "members" | "agents" | "squads";
+      return { data: lists[which] ?? [] };
+    });
+    return useActorLookup().getAvatarUrl;
+  }
+
+  it("resolves server-relative avatar_url against active API base for agents, members, squads", () => {
+    const getAvatarUrl = useAvatarLookupWith({
+      members: [{ user_id: "m1", avatar_url: "/uploads/m1.png" }],
+      agents: [{ id: "a1", avatar_url: "/uploads/workspaces/ws1/avatar.png" }],
+      squads: [{ id: "s1", avatar_url: "/uploads/squads/s1.png" }],
+    });
+    expect(getAvatarUrl("agent", "a1")).toMatch(/\/uploads\/workspaces\/ws1\/avatar\.png$/);
+    expect(getAvatarUrl("agent", "a1")).toMatch(/^https?:\/\//);
+    expect(getAvatarUrl("member", "m1")).toMatch(/\/uploads\/m1\.png$/);
+    expect(getAvatarUrl("member", "m1")).toMatch(/^https?:\/\//);
+    expect(getAvatarUrl("squad", "s1")).toMatch(/\/uploads\/squads\/s1\.png$/);
+    expect(getAvatarUrl("squad", "s1")).toMatch(/^https?:\/\//);
+  });
+
+  it("leaves already-absolute URLs unchanged", () => {
+    const getAvatarUrl = useAvatarLookupWith({
+      agents: [{ id: "a1", avatar_url: "https://cdn.example.com/a.png" }],
+    });
+    expect(getAvatarUrl("agent", "a1")).toBe("https://cdn.example.com/a.png");
+  });
+
+  it("leaves emoji avatar strings unchanged", () => {
+    const getAvatarUrl = useAvatarLookupWith({
+      agents: [{ id: "a1", avatar_url: "emoji:🤖" }],
+    });
+    expect(getAvatarUrl("agent", "a1")).toBe("emoji:🤖");
+  });
+
+  it("returns null when avatar_url is null, empty, or missing", () => {
+    const getAvatarUrl = useAvatarLookupWith({
+      agents: [{ id: "a1", avatar_url: null }, { id: "a2", avatar_url: "" }],
+    });
+    expect(getAvatarUrl("agent", "a1")).toBeNull();
+    expect(getAvatarUrl("agent", "a2")).toBeNull();
+    expect(getAvatarUrl("agent", "nonexistent")).toBeNull();
+    expect(getAvatarUrl(null, null)).toBeNull();
   });
 });
