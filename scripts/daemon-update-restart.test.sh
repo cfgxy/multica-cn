@@ -118,13 +118,10 @@ assert_contains "$manual_dir/multica.log" "daemon restart --profile idata"
 
 busy_dir="$tmp/busy"
 make_fakes "$busy_dir"
-if FAKE_BUSY_TASKS=1 run_helper "$busy_dir" default >"$busy_dir/output" 2>"$busy_dir/error"; then
-  fail "busy daemon restart should fail"
-fi
-assert_contains "$busy_dir/error" "still has 1 active/running/waiting task"
-if [[ -s "$busy_dir/kill.log" ]]; then
-  fail "busy daemon must not be killed"
-fi
+FAKE_BUSY_TASKS=1 run_helper "$busy_dir" default >"$busy_dir/output" 2>"$busy_dir/error"
+assert_contains "$busy_dir/error" "has 1 active/running/waiting task(s); restart proceeds"
+assert_contains "$busy_dir/kill.log" "-KILL 111"
+assert_contains "$busy_dir/output" "default restarted by systemd: 111 -> 222"
 
 update_block="$(awk '/^daemon-update:/{on=1; next} on && /^[A-Za-z0-9_.-]+:/{exit} on' "$repo_root/Makefile")"
 systemd_block="$(awk '/^daemon-update-systemd:/{on=1; next} on && /^[A-Za-z0-9_.-]+:/{exit} on' "$repo_root/Makefile")"
