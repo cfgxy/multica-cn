@@ -766,22 +766,33 @@ func TestPromptGovernanceSwitchWritesBackAutopilotAndSkill(t *testing.T) {
 	skillID := dbfx.Insert(t, "skill", testutil.Cols{
 		"workspace_id": testWorkspaceID,
 		"name":         "prompt-gov-switch-skill",
-		"content":      "skill v2 body",
+		"content":      "skill v1 body",
 		"config":       testutil.Raw("'{}'::jsonb"),
 	})
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(), `DELETE FROM prompt_version WHERE scope = 'skill' AND scope_id = $1`, skillID)
+		testPool.Exec(context.Background(), `DELETE FROM skill_file WHERE skill_id = $1`, skillID)
+		testPool.Exec(context.Background(), `DELETE FROM skill_version WHERE skill_id = $1`, skillID)
 		testPool.Exec(context.Background(), `DELETE FROM skill WHERE id = $1`, skillID)
 	})
-	for i, text := range []string{"skill v1 body", "skill v2 body"} {
-		code, raw := callPromptGov(t, testHandler.SavePromptGovernanceVersion, http.MethodPost,
-			"/api/prompt-governance/skill/"+skillID+"/versions",
-			map[string]any{"content": text, "change_note": fmt.Sprintf("v%d", i+1)},
-			map[string]string{"scope": "skill", "scopeId": skillID})
-		if code != http.StatusOK {
-			t.Fatalf("seed skill v%d: expected 200, got %d: %s", i+1, code, raw)
-		}
-	}
+
+	testPool.Exec(context.Background(), `INSERT INTO skill_version (workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id) VALUES ($1, $2, 1, 'prompt-gov-switch-skill', '', 'skill v1 body', '{}'::jsonb, '[{"path":"guide.txt","content":"v1-file"}]'::jsonb, 'create', $3)`, testWorkspaceID, skillID, testUserID)
+	testPool.Exec(context.Background(), `INSERT INTO skill_file (skill_id, path, content) VALUES ($1, 'guide.txt', 'v1-file')`, skillID)
+
+	callPromptGov(t, testHandler.SavePromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions",
+		map[string]any{"content": "skill v1 body", "change_note": "v1"},
+		map[string]string{"scope": "skill", "scopeId": skillID})
+
+	testPool.Exec(context.Background(), `UPDATE skill SET content = 'skill v2 body' WHERE id = $1`, skillID)
+	testPool.Exec(context.Background(), `UPDATE skill_file SET content = 'v2-file' WHERE skill_id = $1 AND path = 'guide.txt'`, skillID)
+	testPool.Exec(context.Background(), `INSERT INTO skill_version (workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id) VALUES ($1, $2, 2, 'prompt-gov-switch-skill', '', 'skill v2 body', '{}'::jsonb, '[{"path":"guide.txt","content":"v2-file"}]'::jsonb, 'edit', $3)`, testWorkspaceID, skillID, testUserID)
+
+	callPromptGov(t, testHandler.SavePromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions",
+		map[string]any{"content": "skill v2 body", "change_note": "v2"},
+		map[string]string{"scope": "skill", "scopeId": skillID})
+
 	code, raw = callPromptGov(t, testHandler.SwitchPromptGovernanceVersion, http.MethodPost,
 		"/api/prompt-governance/skill/"+skillID+"/versions/1/switch", nil,
 		map[string]string{"scope": "skill", "scopeId": skillID, "version": "1"})
@@ -792,5 +803,10 @@ func TestPromptGovernanceSwitchWritesBackAutopilotAndSkill(t *testing.T) {
 	dbfx.QueryRow(t, `SELECT content FROM skill WHERE id = $1`, skillID).Scan(&content)
 	if content != "skill v1 body" {
 		t.Fatalf("skill.content = %q after switch, want v1 content written back", content)
+	}
+	var fileContent string
+	err := testPool.QueryRow(context.Background(), `SELECT content FROM skill_file WHERE skill_id = $1 AND path = 'guide.txt'`, skillID).Scan(&fileContent)
+	if err != nil || fileContent != "v1-file" {
+		t.Fatalf("skill_file guide.txt = %q (err=%v) after switch, want v1-file restored", fileContent, err)
 	}
 }
