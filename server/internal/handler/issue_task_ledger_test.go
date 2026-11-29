@@ -113,29 +113,23 @@ AC3 TODO 完成不直接导致 AC 验收通过。
 
 	issueID := createLedgerTestIssue(t, "AC Lifecycle Test", desc)
 
-	// 1. Extract ACs
-	w := httptest.NewRecorder()
-	req := newRequest("POST", "/api/issues/"+issueID+"/ac/extract", nil)
-	req = withURLParam(req, "id", issueID)
-	testHandler.ExtractIssueACs(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("ExtractIssueACs: expected 200, got %d: %s", w.Code, w.Body.String())
+	// 1. Verify auto-initialization on CreateIssue: ACs already created
+	wList := httptest.NewRecorder()
+	reqList := newRequest("GET", "/api/issues/"+issueID+"/ac", nil)
+	reqList = withURLParam(reqList, "id", issueID)
+	testHandler.ListIssueACs(wList, reqList)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("ListIssueACs: expected 200, got %d", wList.Code)
 	}
-	var extractResp struct {
-		ExtractedCount int               `json:"extracted_count"`
-		ACs            []IssueACResponse `json:"acs"`
+	var listACs []IssueACResponse
+	if err := json.NewDecoder(wList.Body).Decode(&listACs); err != nil {
+		t.Fatalf("decode list ACs: %v", err)
 	}
-	if err := json.NewDecoder(w.Body).Decode(&extractResp); err != nil {
-		t.Fatalf("decode extract response: %v", err)
+	if len(listACs) != 3 {
+		t.Fatalf("expected 3 auto-initialized ACs, got %d", len(listACs))
 	}
-	if extractResp.ExtractedCount != 3 {
-		t.Fatalf("expected 3 extracted ACs, got %d", extractResp.ExtractedCount)
-	}
-	if len(extractResp.ACs) != 3 {
-		t.Fatalf("expected 3 ACs in list, got %d", len(extractResp.ACs))
-	}
-	if extractResp.ACs[0].Key != "AC1" || extractResp.ACs[0].Status != ACStatusUncompleted {
-		t.Errorf("AC1 mismatch: got %+v", extractResp.ACs[0])
+	if listACs[0].Key != "AC1" || listACs[0].Status != ACStatusUncompleted {
+		t.Errorf("AC1 mismatch: got %+v", listACs[0])
 	}
 
 	// 2. Idempotency: re-extracting should not duplicate or overwrite
@@ -158,7 +152,32 @@ AC3 TODO 完成不直接导致 AC 验收通过。
 		t.Errorf("total AC count should still be 3, got %d", len(extractResp2.ACs))
 	}
 
-	// 3. Manual Create AC
+	// 3. Extract with checkboxes [x] must still initialize as uncompleted without evidence
+	issueWithoutAC := createLedgerTestIssue(t, "No AC Issue", "Plain description")
+	wExCheck := httptest.NewRecorder()
+	reqExCheck := newRequest("POST", "/api/issues/"+issueWithoutAC+"/ac/extract", map[string]any{
+		"description": "## 验收标准\n- [x] AC1: Checked item\n- [ ] AC2: Unchecked item",
+	})
+	reqExCheck = withURLParam(reqExCheck, "id", issueWithoutAC)
+	testHandler.ExtractIssueACs(wExCheck, reqExCheck)
+	if wExCheck.Code != http.StatusOK {
+		t.Fatalf("ExtractIssueACs with checkboxes: expected 200, got %d", wExCheck.Code)
+	}
+	var exCheckResp struct {
+		ExtractedCount int               `json:"extracted_count"`
+		ACs            []IssueACResponse `json:"acs"`
+	}
+	_ = json.NewDecoder(wExCheck.Body).Decode(&exCheckResp)
+	if exCheckResp.ExtractedCount != 2 {
+		t.Fatalf("expected 2 extracted items, got %d", exCheckResp.ExtractedCount)
+	}
+	for _, ac := range exCheckResp.ACs {
+		if ac.Status != ACStatusUncompleted {
+			t.Errorf("extracted AC %s should be uncompleted even if checked, got %s", ac.Key, ac.Status)
+		}
+	}
+
+	// 4. Manual Create AC
 	wCreate := httptest.NewRecorder()
 	reqCreate := newRequest("POST", "/api/issues/"+issueID+"/ac", map[string]any{
 		"key":   "AC4",
@@ -175,8 +194,43 @@ AC3 TODO 完成不直接导致 AC 验收通过。
 		t.Errorf("created AC mismatch: %+v", createdAC)
 	}
 
-	// 4. Verify AC with evidence
-	ac1ID := extractResp.ACs[0].ID
+	// Disallow creating directly in verified or rejected status
+	wCreateBad := httptest.NewRecorder()
+	reqCreateBad := newRequest("POST", "/api/issues/"+issueID+"/ac", map[string]any{
+		"key":    "AC5",
+		"title":  "Bypass verification",
+		"status": "verified",
+	})
+	reqCreateBad = withURLParam(reqCreateBad, "id", issueID)
+	testHandler.CreateIssueAC(wCreateBad, reqCreateBad)
+	if wCreateBad.Code != http.StatusBadRequest {
+		t.Fatalf("CreateIssueAC directly verified: expected 400, got %d", wCreateBad.Code)
+	}
+
+	// 5. UpdateIssueAC: disallow setting status to verified or rejected directly
+	ac1ID := listACs[0].ID
+	wUpdateBypass := httptest.NewRecorder()
+	reqUpdateBypass := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac1ID, map[string]any{
+		"status": "verified",
+	})
+	reqUpdateBypass = withURLParams(reqUpdateBypass, "id", issueID, "acId", ac1ID)
+	testHandler.UpdateIssueAC(wUpdateBypass, reqUpdateBypass)
+	if wUpdateBypass.Code != http.StatusBadRequest {
+		t.Fatalf("UpdateIssueAC with status verified directly: expected 400, got %d", wUpdateBypass.Code)
+	}
+
+	// 6. Verify AC without evidence must fail with 400
+	wVerifyEmpty := httptest.NewRecorder()
+	reqVerifyEmpty := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac1ID+"/verify", map[string]any{
+		"note": "empty evidence",
+	})
+	reqVerifyEmpty = withURLParams(reqVerifyEmpty, "id", issueID, "acId", ac1ID)
+	testHandler.VerifyIssueAC(wVerifyEmpty, reqVerifyEmpty)
+	if wVerifyEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("VerifyIssueAC without evidence: expected 400, got %d", wVerifyEmpty.Code)
+	}
+
+	// 7. Verify AC with evidence succeeds
 	wVerify := httptest.NewRecorder()
 	reqVerify := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac1ID+"/verify", map[string]any{
 		"note": "QA passed automated tests",
@@ -202,8 +256,8 @@ AC3 TODO 完成不直接导致 AC 验收通过。
 		t.Errorf("expected 2 evidence items, got %d", len(verifiedAC.Evidence))
 	}
 
-	// 5. Reject AC
-	ac2ID := extractResp.ACs[1].ID
+	// 8. Reject AC
+	ac2ID := listACs[1].ID
 	wReject := httptest.NewRecorder()
 	reqReject := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac2ID+"/reject", map[string]any{
 		"reason": "Boundary case fails on empty input",
@@ -222,13 +276,50 @@ AC3 TODO 完成不直接导致 AC 验收通过。
 		t.Errorf("unexpected rejection reason: %s", rejectedAC.RejectionReason)
 	}
 
-	// 6. Delete AC
+	// 9. Reopen AC resets to uncompleted
+	wReopen := httptest.NewRecorder()
+	reqReopen := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac2ID+"/reopen", map[string]any{
+		"note": "Reopened for bug fix",
+	})
+	reqReopen = withURLParams(reqReopen, "id", issueID, "acId", ac2ID)
+	testHandler.ReopenIssueAC(wReopen, reqReopen)
+	if wReopen.Code != http.StatusOK {
+		t.Fatalf("ReopenIssueAC: expected 200, got %d: %s", wReopen.Code, wReopen.Body.String())
+	}
+	var reopenedAC IssueACResponse
+	_ = json.NewDecoder(wReopen.Body).Decode(&reopenedAC)
+	if reopenedAC.Status != ACStatusUncompleted {
+		t.Errorf("expected status uncompleted on reopen, got %s", reopenedAC.Status)
+	}
+	if reopenedAC.RejectionReason != "" {
+		t.Errorf("expected cleared rejection reason, got %s", reopenedAC.RejectionReason)
+	}
+
+	// 10. Delete AC with audit
 	wDel := httptest.NewRecorder()
 	reqDel := newRequest("DELETE", "/api/issues/"+issueID+"/ac/"+createdAC.ID, nil)
 	reqDel = withURLParams(reqDel, "id", issueID, "acId", createdAC.ID)
 	testHandler.DeleteIssueAC(wDel, reqDel)
 	if wDel.Code != http.StatusNoContent {
 		t.Fatalf("DeleteIssueAC: expected 204, got %d: %s", wDel.Code, wDel.Body.String())
+	}
+
+	// Check audit trail contains deleted record
+	wAud := httptest.NewRecorder()
+	reqAud := newRequest("GET", "/api/issues/"+issueID+"/ledger", nil)
+	reqAud = withURLParam(reqAud, "id", issueID)
+	testHandler.GetIssueLedger(wAud, reqAud)
+	var ledgerResp IssueLedgerResponse
+	_ = json.NewDecoder(wAud.Body).Decode(&ledgerResp)
+	hasDeleteAudit := false
+	for _, a := range ledgerResp.Audit {
+		if a.Action == "deleted" && a.TargetType == "ac" {
+			hasDeleteAudit = true
+			break
+		}
+	}
+	if !hasDeleteAudit {
+		t.Errorf("expected audit trail to contain deleted AC action")
 	}
 }
 
@@ -345,6 +436,91 @@ func TestIssueTodo_LifecycleAndACAssociation(t *testing.T) {
 	}
 	if reopenedTodo.NextStep != "修复 QA 提出的边界问题" {
 		t.Errorf("next_step mismatch: %s", reopenedTodo.NextStep)
+	}
+
+	// 7. Verify creating TODO with invalid AC ID fails with 400
+	wInvalidAC := httptest.NewRecorder()
+	reqInvalidAC := newRequest("POST", "/api/issues/"+issueID+"/todos", map[string]any{
+		"title":  "Invalid AC association",
+		"ac_ids": []string{"INVALID_AC_KEY_999"},
+	})
+	reqInvalidAC = withURLParam(reqInvalidAC, "id", issueID)
+	testHandler.CreateIssueTodo(wInvalidAC, reqInvalidAC)
+	if wInvalidAC.Code != http.StatusBadRequest {
+		t.Fatalf("CreateIssueTodo with invalid AC: expected 400, got %d", wInvalidAC.Code)
+	}
+
+	// 8. Delete TODO and verify deletion audit
+	wDelTodo := httptest.NewRecorder()
+	reqDelTodo := newRequest("DELETE", "/api/issues/"+issueID+"/todos/"+createdTodo.ID, nil)
+	reqDelTodo = withURLParams(reqDelTodo, "id", issueID, "todoId", createdTodo.ID)
+	testHandler.DeleteIssueTodo(wDelTodo, reqDelTodo)
+	if wDelTodo.Code != http.StatusNoContent {
+		t.Fatalf("DeleteIssueTodo: expected 204, got %d", wDelTodo.Code)
+	}
+
+	wAud2 := httptest.NewRecorder()
+	reqAud2 := newRequest("GET", "/api/issues/"+issueID+"/ledger", nil)
+	reqAud2 = withURLParam(reqAud2, "id", issueID)
+	testHandler.GetIssueLedger(wAud2, reqAud2)
+	var ledgerResp2 IssueLedgerResponse
+	_ = json.NewDecoder(wAud2.Body).Decode(&ledgerResp2)
+	hasDeleteTodoAudit := false
+	for _, a := range ledgerResp2.Audit {
+		if a.Action == "deleted" && a.TargetType == "todo" {
+			hasDeleteTodoAudit = true
+			break
+		}
+	}
+	if !hasDeleteTodoAudit {
+		t.Errorf("expected audit trail to contain deleted TODO action")
+	}
+}
+
+func TestIssueTaskLedger_OptimisticConcurrency(t *testing.T) {
+	issueID := createLedgerTestIssue(t, "Concurrency Test", "## 验收标准\n- **AC1**：并发保护")
+
+	wGet := httptest.NewRecorder()
+	reqGet := newRequest("GET", "/api/issues/"+issueID, nil)
+	reqGet = withURLParam(reqGet, "id", issueID)
+	testHandler.GetIssue(wGet, reqGet)
+	var issueResp IssueResponse
+	_ = json.NewDecoder(wGet.Body).Decode(&issueResp)
+
+	// 1. ExpectedRevision mismatch returns 409
+	wConflict := httptest.NewRecorder()
+	badRev := issueResp.Revision + 100
+	reqConflict := newRequest("POST", "/api/issues/"+issueID+"/ac", map[string]any{
+		"title":             "Conflict AC",
+		"expected_revision": badRev,
+	})
+	reqConflict = withURLParam(reqConflict, "id", issueID)
+	testHandler.CreateIssueAC(wConflict, reqConflict)
+	if wConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict, got %d: %s", wConflict.Code, wConflict.Body.String())
+	}
+
+	// 2. ExpectedRevision matching succeeds and bumps revision
+	wSuccess := httptest.NewRecorder()
+	reqSuccess := newRequest("POST", "/api/issues/"+issueID+"/ac", map[string]any{
+		"title":             "Guarded AC",
+		"expected_revision": issueResp.Revision,
+	})
+	reqSuccess = withURLParam(reqSuccess, "id", issueID)
+	testHandler.CreateIssueAC(wSuccess, reqSuccess)
+	if wSuccess.Code != http.StatusCreated {
+		t.Fatalf("expected 201 created, got %d: %s", wSuccess.Code, wSuccess.Body.String())
+	}
+
+	// 3. Issue revision should now be incremented
+	wGet2 := httptest.NewRecorder()
+	reqGet2 := newRequest("GET", "/api/issues/"+issueID, nil)
+	reqGet2 = withURLParam(reqGet2, "id", issueID)
+	testHandler.GetIssue(wGet2, reqGet2)
+	var issueResp2 IssueResponse
+	_ = json.NewDecoder(wGet2.Body).Decode(&issueResp2)
+	if issueResp2.Revision <= issueResp.Revision {
+		t.Fatalf("expected bumped revision > %d, got %d", issueResp.Revision, issueResp2.Revision)
 	}
 }
 

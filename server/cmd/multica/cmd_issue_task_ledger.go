@@ -53,6 +53,13 @@ var issueACRejectCmd = &cobra.Command{
 	RunE:  runIssueACReject,
 }
 
+var issueACReopenCmd = &cobra.Command{
+	Use:   "reopen <issue-id> <ac-id-or-key>",
+	Short: "Reopen a verified or rejected acceptance criterion back to uncompleted",
+	Args:  exactArgs(2),
+	RunE:  runIssueACReopen,
+}
+
 var issueACDeleteCmd = &cobra.Command{
 	Use:   "delete <issue-id> <ac-id>",
 	Short: "Delete an acceptance criterion",
@@ -120,6 +127,7 @@ func init() {
 	issueACCmd.AddCommand(issueACAddCmd)
 	issueACCmd.AddCommand(issueACVerifyCmd)
 	issueACCmd.AddCommand(issueACRejectCmd)
+	issueACCmd.AddCommand(issueACReopenCmd)
 	issueACCmd.AddCommand(issueACDeleteCmd)
 
 	issueTodoCmd.AddCommand(issueTodoListCmd)
@@ -136,21 +144,30 @@ func init() {
 	issueACAddCmd.Flags().String("title", "", "AC title / acceptance criterion description")
 	_ = issueACAddCmd.MarkFlagRequired("title")
 	issueACAddCmd.Flags().String("status", "uncompleted", "AC status (uncompleted, pending_verification, verified, rejected)")
+	issueACAddCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueACAddCmd.Flags().String("output", "json", "Output format: table or json")
 
+	issueACVerifyCmd.Flags().String("evidence", "", "Verification evidence summary or text (required if no --evidence-url or --evidence-note)")
 	issueACVerifyCmd.Flags().String("note", "", "Verification note")
 	issueACVerifyCmd.Flags().String("evidence-type", "text", "Evidence type (run, commit, pr, test, screenshot, text)")
 	issueACVerifyCmd.Flags().String("evidence-url", "", "Evidence url or identifier")
 	issueACVerifyCmd.Flags().String("evidence-note", "", "Evidence note")
+	issueACVerifyCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueACVerifyCmd.Flags().String("output", "json", "Output format: table or json")
 
 	issueACRejectCmd.Flags().String("reason", "", "Rejection reason (required)")
 	_ = issueACRejectCmd.MarkFlagRequired("reason")
 	issueACRejectCmd.Flags().String("note", "", "Rejection note")
+	issueACRejectCmd.Flags().String("evidence", "", "Rejection evidence summary or text")
 	issueACRejectCmd.Flags().String("evidence-type", "text", "Evidence type")
 	issueACRejectCmd.Flags().String("evidence-url", "", "Evidence url or identifier")
 	issueACRejectCmd.Flags().String("evidence-note", "", "Evidence note")
+	issueACRejectCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueACRejectCmd.Flags().String("output", "json", "Output format: table or json")
+
+	issueACReopenCmd.Flags().String("note", "", "Reopening note")
+	issueACReopenCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
+	issueACReopenCmd.Flags().String("output", "json", "Output format: table or json")
 
 	// Flags for TODO commands
 	issueTodoListCmd.Flags().String("output", "table", "Output format: table or json")
@@ -162,9 +179,11 @@ func init() {
 	issueTodoAddCmd.Flags().String("next-step", "", "Immediate next step")
 	issueTodoAddCmd.Flags().String("blocked-reason", "", "Blocked reason if blocked")
 	issueTodoAddCmd.Flags().StringSlice("ac", nil, "Associated AC keys or IDs (repeatable or comma-separated)")
-	issueTodoAddCmd.Flags().String("evidence-type", "", "Evidence type")
+	issueTodoAddCmd.Flags().String("evidence", "", "Evidence summary or note")
+	issueTodoAddCmd.Flags().String("evidence-type", "text", "Evidence type")
 	issueTodoAddCmd.Flags().String("evidence-url", "", "Evidence url")
 	issueTodoAddCmd.Flags().String("evidence-note", "", "Evidence note")
+	issueTodoAddCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueTodoAddCmd.Flags().String("output", "json", "Output format: table or json")
 
 	issueTodoUpdateCmd.Flags().String("title", "", "Updated title")
@@ -172,13 +191,16 @@ func init() {
 	issueTodoUpdateCmd.Flags().String("next-step", "", "Updated next step")
 	issueTodoUpdateCmd.Flags().String("blocked-reason", "", "Updated blocked reason")
 	issueTodoUpdateCmd.Flags().StringSlice("ac", nil, "Associated AC keys or IDs")
-	issueTodoUpdateCmd.Flags().String("evidence-type", "", "Evidence type")
+	issueTodoUpdateCmd.Flags().String("evidence", "", "Evidence summary or note")
+	issueTodoUpdateCmd.Flags().String("evidence-type", "text", "Evidence type")
 	issueTodoUpdateCmd.Flags().String("evidence-url", "", "Evidence url")
 	issueTodoUpdateCmd.Flags().String("evidence-note", "", "Evidence note")
+	issueTodoUpdateCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueTodoUpdateCmd.Flags().String("output", "json", "Output format: table or json")
 
 	issueTodoReopenCmd.Flags().String("next-step", "", "Next step on reopen")
 	issueTodoReopenCmd.Flags().String("note", "", "Reopen reason / note")
+	issueTodoReopenCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueTodoReopenCmd.Flags().String("output", "json", "Output format: table or json")
 
 	// Flags for Ledger command
@@ -348,19 +370,39 @@ func runIssueACVerify(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	evidence, _ := cmd.Flags().GetString("evidence")
 	note, _ := cmd.Flags().GetString("note")
 	evType, _ := cmd.Flags().GetString("evidence-type")
 	evURL, _ := cmd.Flags().GetString("evidence-url")
 	evNote, _ := cmd.Flags().GetString("evidence-note")
+	expectedRev, _ := cmd.Flags().GetInt64("expected-revision")
+
+	if strings.TrimSpace(evidence) == "" && strings.TrimSpace(evURL) == "" && strings.TrimSpace(evNote) == "" {
+		return fmt.Errorf("verification requires evidence (--evidence, --evidence-url, or --evidence-note)")
+	}
 
 	body := map[string]any{
 		"note": note,
 	}
-	if evURL != "" || evNote != "" {
-		body["evidence"] = []map[string]any{
-			{"type": evType, "url": evURL, "note": evNote},
-		}
+	if expectedRev > 0 {
+		body["expected_revision"] = expectedRev
 	}
+
+	var evList []map[string]any
+	if strings.TrimSpace(evidence) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"note": evidence,
+		})
+	}
+	if strings.TrimSpace(evURL) != "" || strings.TrimSpace(evNote) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"url":  evURL,
+			"note": evNote,
+		})
+	}
+	body["evidence"] = evList
 
 	var updated map[string]any
 	if err := client.PostJSON(ctx, "/api/issues/"+issueRef.ID+"/ac/"+acID+"/verify", body, &updated); err != nil {
@@ -394,19 +436,40 @@ func runIssueACReject(cmd *cobra.Command, args []string) error {
 	}
 
 	reason, _ := cmd.Flags().GetString("reason")
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("rejection reason is required (--reason)")
+	}
 	note, _ := cmd.Flags().GetString("note")
+	evidence, _ := cmd.Flags().GetString("evidence")
 	evType, _ := cmd.Flags().GetString("evidence-type")
 	evURL, _ := cmd.Flags().GetString("evidence-url")
 	evNote, _ := cmd.Flags().GetString("evidence-note")
+	expectedRev, _ := cmd.Flags().GetInt64("expected-revision")
 
 	body := map[string]any{
 		"reason": reason,
 		"note":   note,
 	}
-	if evURL != "" || evNote != "" {
-		body["evidence"] = []map[string]any{
-			{"type": evType, "url": evURL, "note": evNote},
-		}
+	if expectedRev > 0 {
+		body["expected_revision"] = expectedRev
+	}
+
+	var evList []map[string]any
+	if strings.TrimSpace(evidence) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"note": evidence,
+		})
+	}
+	if strings.TrimSpace(evURL) != "" || strings.TrimSpace(evNote) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"url":  evURL,
+			"note": evNote,
+		})
+	}
+	if len(evList) > 0 {
+		body["evidence"] = evList
 	}
 
 	var updated map[string]any
@@ -417,6 +480,47 @@ func runIssueACReject(cmd *cobra.Command, args []string) error {
 	output, _ := cmd.Flags().GetString("output")
 	if output == "table" {
 		fmt.Printf("Rejected %s: %s [Reason: %s]\n", updated["key"], updated["title"], updated["rejection_reason"])
+		return nil
+	}
+	return cli.PrintJSON(os.Stdout, updated)
+}
+
+func runIssueACReopen(cmd *cobra.Command, args []string) error {
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+
+	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	if err != nil {
+		return err
+	}
+
+	acID, err := resolveACID(ctx, client, issueRef.ID, args[1])
+	if err != nil {
+		return err
+	}
+
+	note, _ := cmd.Flags().GetString("note")
+	expectedRev, _ := cmd.Flags().GetInt64("expected-revision")
+
+	body := map[string]any{
+		"note": note,
+	}
+	if expectedRev > 0 {
+		body["expected_revision"] = expectedRev
+	}
+
+	var updated map[string]any
+	if err := client.PostJSON(ctx, "/api/issues/"+issueRef.ID+"/ac/"+acID+"/reopen", body, &updated); err != nil {
+		return fmt.Errorf("reopen AC: %w", err)
+	}
+
+	output, _ := cmd.Flags().GetString("output")
+	if output == "table" {
+		fmt.Printf("Reopened %s: %s [Status: %s]\n", updated["key"], updated["title"], updated["status"])
 		return nil
 	}
 	return cli.PrintJSON(os.Stdout, updated)
@@ -524,6 +628,11 @@ func runIssueTodoAdd(cmd *cobra.Command, args []string) error {
 	nextStep, _ := cmd.Flags().GetString("next-step")
 	blockedReason, _ := cmd.Flags().GetString("blocked-reason")
 	acIDs, _ := cmd.Flags().GetStringSlice("ac")
+	evidence, _ := cmd.Flags().GetString("evidence")
+	evType, _ := cmd.Flags().GetString("evidence-type")
+	evURL, _ := cmd.Flags().GetString("evidence-url")
+	evNote, _ := cmd.Flags().GetString("evidence-note")
+	expectedRev, _ := cmd.Flags().GetInt64("expected-revision")
 
 	body := map[string]any{
 		"title":          title,
@@ -532,14 +641,26 @@ func runIssueTodoAdd(cmd *cobra.Command, args []string) error {
 		"blocked_reason": blockedReason,
 		"ac_ids":         acIDs,
 	}
+	if expectedRev > 0 {
+		body["expected_revision"] = expectedRev
+	}
 
-	evType, _ := cmd.Flags().GetString("evidence-type")
-	evURL, _ := cmd.Flags().GetString("evidence-url")
-	evNote, _ := cmd.Flags().GetString("evidence-note")
-	if evURL != "" || evNote != "" {
-		body["evidence"] = []map[string]any{
-			{"type": evType, "url": evURL, "note": evNote},
-		}
+	var evList []map[string]any
+	if strings.TrimSpace(evidence) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"note": evidence,
+		})
+	}
+	if strings.TrimSpace(evURL) != "" || strings.TrimSpace(evNote) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"url":  evURL,
+			"note": evNote,
+		})
+	}
+	if len(evList) > 0 {
+		body["evidence"] = evList
 	}
 
 	var created map[string]any
@@ -590,14 +711,34 @@ func runIssueTodoUpdate(cmd *cobra.Command, args []string) error {
 		v, _ := cmd.Flags().GetStringSlice("ac")
 		body["ac_ids"] = v
 	}
+	if cmd.Flags().Changed("expected-revision") {
+		v, _ := cmd.Flags().GetInt64("expected-revision")
+		if v > 0 {
+			body["expected_revision"] = v
+		}
+	}
 
+	evidence, _ := cmd.Flags().GetString("evidence")
 	evType, _ := cmd.Flags().GetString("evidence-type")
 	evURL, _ := cmd.Flags().GetString("evidence-url")
 	evNote, _ := cmd.Flags().GetString("evidence-note")
-	if evURL != "" || evNote != "" {
-		body["evidence"] = []map[string]any{
-			{"type": evType, "url": evURL, "note": evNote},
-		}
+
+	var evList []map[string]any
+	if strings.TrimSpace(evidence) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"note": evidence,
+		})
+	}
+	if strings.TrimSpace(evURL) != "" || strings.TrimSpace(evNote) != "" {
+		evList = append(evList, map[string]any{
+			"type": evType,
+			"url":  evURL,
+			"note": evNote,
+		})
+	}
+	if len(evList) > 0 {
+		body["evidence"] = evList
 	}
 
 	var updated map[string]any
@@ -629,10 +770,14 @@ func runIssueTodoReopen(cmd *cobra.Command, args []string) error {
 
 	nextStep, _ := cmd.Flags().GetString("next-step")
 	note, _ := cmd.Flags().GetString("note")
+	expectedRev, _ := cmd.Flags().GetInt64("expected-revision")
 
 	body := map[string]any{
 		"next_step": nextStep,
 		"note":      note,
+	}
+	if expectedRev > 0 {
+		body["expected_revision"] = expectedRev
 	}
 
 	var reopened map[string]any

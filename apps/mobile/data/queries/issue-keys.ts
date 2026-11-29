@@ -81,4 +81,7 @@ export const issueKeys = {
   // markdown renderer to resolve `mc://file/<id>` URIs to download_url.
   attachments: (wsId: string | null, id: string) =>
     [...issueKeys.all(wsId), "attachments", id] as const,
+  // Task execution ledger (RUYI-971) — structured AC and dynamic TODOs.
+  ledger: (wsId: string | null, id: string) =>
+    [...issueKeys.all(wsId), "ledger", id] as const,
 };

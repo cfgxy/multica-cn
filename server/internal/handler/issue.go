@@ -3178,6 +3178,11 @@ func (h *Handler) CreateIssue(w http.ResponseWriter, r *http.Request) {
 	issue := res.Issue
 	slog.Info("issue created", append(logger.RequestAttrs(r), "issue_id", uuidToString(issue.ID), "title", issue.Title, "status", issue.Status, "workspace_id", workspaceID)...)
 
+	// RUYI-971: Auto-initialize structured ACs if the description contains an AC section
+	if issue.Description.Valid && strings.TrimSpace(issue.Description.String) != "" {
+		_, _ = h.autoInitializeIssueACs(r.Context(), issue, creatorType, parseUUID(actualCreatorID))
+	}
+
 	resp := issueToResponse(issue, prefix)
 	fillCreated(&resp)
 	resp.Attachments = buildAttachmentResponses(res.Attachments)
