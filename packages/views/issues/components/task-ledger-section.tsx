@@ -25,6 +25,7 @@ import {
   useCreateAC,
   useVerifyAC,
   useRejectAC,
+  useReopenAC,
   useDeleteAC,
   useCreateTodo,
   useUpdateTodo,
@@ -68,6 +69,7 @@ export function TaskLedgerSection({
   const createACMutation = useCreateAC(issueId);
   const verifyACMutation = useVerifyAC(issueId);
   const rejectACMutation = useRejectAC(issueId);
+  const reopenACMutation = useReopenAC(issueId);
   const deleteACMutation = useDeleteAC(issueId);
 
   const createTodoMutation = useCreateTodo(issueId);
@@ -526,6 +528,18 @@ export function TaskLedgerSection({
                             {t(($) => $.ledger.reject_action)}
                           </Button>
                         )}
+                        {ac.status === "rejected" && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-micro font-medium text-amber-600 hover:text-amber-700 hover:bg-amber-500/10 border-amber-500/30"
+                            onClick={() => reopenACMutation.mutate(ac.id)}
+                            disabled={reopenACMutation.isPending}
+                          >
+                            <RotateCcw className="h-3 w-3 mr-1" />
+                            {t(($) => $.ledger.reopen_action)}
+                          </Button>
+                        )}
                         <Button
                           size="sm"
                           variant="ghost"
@@ -709,7 +723,7 @@ export function TaskLedgerSection({
           <div className="space-y-3 py-2">
             <div>
               <label className="text-caption font-medium mb-1 block">
-                {t(($) => $.ledger.evidence)}
+                {t(($) => $.ledger.evidence)} *
               </label>
               <Textarea
                 value={verifyEvidence}
@@ -726,7 +740,7 @@ export function TaskLedgerSection({
             <Button
               className="bg-emerald-600 hover:bg-emerald-700 text-white"
               onClick={handleVerifyAC}
-              disabled={verifyACMutation.isPending}
+              disabled={verifyACMutation.isPending || !verifyEvidence.trim()}
             >
               {t(($) => $.ledger.verify_action)}
             </Button>
