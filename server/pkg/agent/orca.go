@@ -221,10 +221,12 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 	if lease, ok := orcaDynamicLeases[targetDir]; ok {
 		lease.refCount++
 		lease.paths[cleanCwd] = true
+		orcaDynamicLeases[cleanCwd] = lease
 		return lease.selector, createLeaseRelease(lease, execPath, cfg), nil
 	}
 	if lease, ok := orcaDynamicLeases[cleanCwd]; ok {
 		lease.refCount++
+		lease.paths[cleanCwd] = true
 		return lease.selector, createLeaseRelease(lease, execPath, cfg), nil
 	}
 
@@ -289,6 +291,20 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 		}
 		if setupID == "" && strings.Contains(reShowOut.Result.Worktree.ID, "::") {
 			setupID = strings.SplitN(reShowOut.Result.Worktree.ID, "::", 2)[0]
+		}
+		if setupID == "" {
+			listCmd := cfg.commandAt(execPath).exec(ctx, "repo", "list", "--json")
+			if listBytes, _ := outputOwned(listCmd, cfg.Logger); len(listBytes) > 0 {
+				var listOut orcaRepoListOutput
+				if err := json.Unmarshal(listBytes, &listOut); err == nil && listOut.OK {
+					for _, r := range listOut.Result.Repos {
+						if filepath.Clean(r.Path) == targetDir {
+							setupID = r.ID
+							break
+						}
+					}
+				}
+			}
 		}
 
 		lease := &orcaDynamicLease{
@@ -528,7 +544,7 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				})
 			}
 
-			if readOut.Result.State == "done" {
+			if readOut.Result.State == "done" || readOut.Result.State == "completed" || readOut.Result.State == "settled" {
 				terminalState = "done"
 				break
 			}
@@ -536,11 +552,25 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				terminalState = "failed"
 				break
 			}
+			if readOut.Result.State == "cancelled" {
+				terminalState = "cancelled"
+				break
+			}
 		}
 
 		if terminalState == "done" {
 			finish(Result{
 				Status:     "completed",
+				Output:     finalOutput,
+				SessionID:  sessionID,
+				DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return
+		}
+
+		if terminalState == "cancelled" {
+			finish(Result{
+				Status:     "cancelled",
 				Output:     finalOutput,
 				SessionID:  sessionID,
 				DurationMs: time.Since(startTime).Milliseconds(),

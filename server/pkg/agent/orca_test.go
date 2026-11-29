@@ -462,6 +462,103 @@ exit 1
 	}
 }
 
+func TestOrcaReadOutputSettled(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+
+	script := `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "launch" ]; then
+  echo '{"id":"launch-1","ok":true,"result":{"outcome":{"kind":"structured","sessionId":"session-settled-123"}}}'
+  exit 0
+fi
+
+if [ "$1" = "agent" ] && [ "$2" = "read" ]; then
+  echo '{"id":"read-1","ok":true,"result":{"orcaSessionId":"session-settled-123","state":"settled","entries":[{"role":"assistant","text":"settled output"}]}}'
+  exit 0
+fi
+
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt2:local:test"}}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+
+	cfg := Config{ExecutablePath: fakeOrca}
+	backend := &orcaBackend{cfg: cfg}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := backend.Execute(ctx, "settled prompt", ExecOptions{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("backend.Execute failed: %v", err)
+	}
+
+	var finalResult Result
+	for res := range sess.Result {
+		finalResult = res
+	}
+
+	if finalResult.Status != "completed" {
+		t.Errorf("expected status 'completed' for settled state, got %q", finalResult.Status)
+	}
+	if finalResult.Output != "settled output" {
+		t.Errorf("expected output 'settled output', got %q", finalResult.Output)
+	}
+}
+
+func TestOrcaReadOutputCancelledState(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+
+	script := `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "launch" ]; then
+  echo '{"id":"launch-1","ok":true,"result":{"outcome":{"kind":"structured","sessionId":"session-cancel-123"}}}'
+  exit 0
+fi
+
+if [ "$1" = "agent" ] && [ "$2" = "read" ]; then
+  echo '{"id":"read-1","ok":true,"result":{"orcaSessionId":"session-cancel-123","state":"cancelled","entries":[{"role":"assistant","text":"cancelled by user"}]}}'
+  exit 0
+fi
+
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt2:local:test"}}}}'
+  exit 0
+fi
+
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+
+	cfg := Config{ExecutablePath: fakeOrca}
+	backend := &orcaBackend{cfg: cfg}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := backend.Execute(ctx, "cancel prompt", ExecOptions{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("backend.Execute failed: %v", err)
+	}
+
+	var finalResult Result
+	for res := range sess.Result {
+		finalResult = res
+	}
+
+	if finalResult.Status != "cancelled" {
+		t.Errorf("expected status 'cancelled', got %q", finalResult.Status)
+	}
+}
+
 func TestOrcaReadOutputTimeout(t *testing.T) {
 	tmpDir := t.TempDir()
 	fakeOrca := filepath.Join(tmpDir, "fake-orca")
