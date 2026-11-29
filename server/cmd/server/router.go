@@ -2798,6 +2798,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 							r.Patch("/", h.UpdateIssueAC)
 							r.Post("/verify", h.VerifyIssueAC)
 							r.Post("/reject", h.RejectIssueAC)
+							r.Post("/reopen", h.ReopenIssueAC)
 							r.Delete("/", h.DeleteIssueAC)
 						})
 					})

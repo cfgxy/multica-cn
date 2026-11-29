@@ -892,3 +892,67 @@ describe("ApiClient.transcribeVoiceAudio (RUYI-710 阶段 2 降级听写)", () =
     );
   });
 });
+
+describe("ApiClient.getIssueLedger (RUYI-971)", () => {
+  it("requests the issue ledger endpoint and returns the ledger payload", async () => {
+    const mockLedger = {
+      acs: [
+        {
+          id: "ac-1",
+          workspace_id: "ws-1",
+          issue_id: "issue-1",
+          key: "AC1",
+          title: "Verify ledger",
+          status: "verified",
+          evidence: [{ type: "test", note: "pass" }],
+          rejection_reason: "",
+          position: 0,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+      todos: [
+        {
+          id: "todo-1",
+          workspace_id: "ws-1",
+          issue_id: "issue-1",
+          title: "Complete integration",
+          status: "in_progress",
+          next_step: "run e2e",
+          blocked_reason: "",
+          ac_ids: ["AC1"],
+          evidence: [],
+          position: 0,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+      audit: [],
+      summary: {
+        ac_total: 1,
+        ac_verified: 1,
+        ac_pending: 0,
+        ac_rejected: 0,
+        todo_total: 1,
+        todo_completed: 0,
+        todo_in_progress: 1,
+        todo_pending: 0,
+        todo_blocked: 0,
+        current_next_steps: ["run e2e"],
+      },
+    };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(mockLedger), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    globalThis.fetch = fetchMock;
+
+    const result = await api.getIssueLedger("issue-1");
+
+    expect(result).toEqual(mockLedger);
+    const [path] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(path).toBe("https://api.example.test/api/issues/issue-1/ledger");
+  });
+});

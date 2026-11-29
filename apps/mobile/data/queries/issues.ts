@@ -152,3 +152,15 @@ export const issueAttachmentsOptions = (wsId: string | null, id: string) =>
     queryFn: ({ signal }) => api.listAttachments(id, { signal }),
     enabled: !!wsId && !!id,
   });
+
+/**
+ * Task execution ledger (RUYI-971) — structured AC and dynamic TODOs.
+ * Refetched on mount to guarantee fresh execution and verification state.
+ */
+export const issueLedgerOptions = (wsId: string | null, id: string) =>
+  queryOptions({
+    queryKey: issueKeys.ledger(wsId, id),
+    queryFn: ({ signal }) => api.getIssueLedger(id, { signal }),
+    enabled: !!wsId && !!id,
+    refetchOnMount: "always",
+  });

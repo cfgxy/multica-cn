@@ -60,6 +60,7 @@ import type {
   InboxItem,
   InboxWorkspaceUnread,
   Issue,
+  IssueLedger,
   IssueRelationsResponse,
   IssueDecision,
   WorkspaceDecisionInbox,
@@ -2026,6 +2027,15 @@ class ApiClient {
       EMPTY_ISSUE_RELATIONS,
       { ...opts, endpoint: "getIssueRelations" },
     );
+  }
+
+  // Task execution ledger (RUYI-971) — mirrors packages/core/api/client.ts
+  // getIssueLedger → GET /api/issues/:id/ledger.
+  async getIssueLedger(
+    id: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<IssueLedger> {
+    return this.fetch<IssueLedger>(`/api/issues/${id}/ledger`, opts);
   }
 
   // Sub-issues of a parent — mirrors web packages/core/api/client.ts

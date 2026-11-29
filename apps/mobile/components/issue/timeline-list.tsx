@@ -108,6 +108,7 @@ import { Text } from "@/components/ui/text";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { IssueHeaderCard } from "./issue-header-card";
 import { IssueDescription } from "./issue-description";
+import { IssueTaskLedger } from "./issue-task-ledger";
 import { IssueReactionRow } from "./issue-reaction-row";
 import { ActivityRow } from "./activity-row";
 import { CommentCard } from "./comment-card";
@@ -1171,6 +1172,7 @@ export const TimelineList = forwardRef<TimelineListHandle, Props>(
     <View>
       <IssueHeaderCard issue={issue} />
       <IssueDescription issueId={issue.id} description={issue.description} />
+      <IssueTaskLedger issueId={issue.id} />
       <IssueReactionRow issue={issue} />
       {canChangeTimelineSort ? (
         <View className="px-4 pt-3 gap-2 border-t border-border">
