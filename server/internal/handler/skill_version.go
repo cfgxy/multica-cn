@@ -44,7 +44,7 @@ func lockSkillVersionTarget(ctx context.Context, tx pgx.Tx, skill db.Skill) erro
 
 // appendSkillVersion runs inside the mutation transaction while the skill row
 // is locked. The lock serializes both the content snapshot and version number.
-func appendSkillVersion(ctx context.Context, tx pgx.Tx, skillID, authorID pgtype.UUID, source string, sourceVersion *int32) error {
+func appendSkillVersion(ctx context.Context, tx db.DBTX, skillID, authorID pgtype.UUID, source string, sourceVersion *int32) error {
 	var workspaceID pgtype.UUID
 	var name, description, content string
 	var config []byte

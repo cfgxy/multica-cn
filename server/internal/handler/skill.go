@@ -653,6 +653,25 @@ func (h *Handler) UpdateSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var hasPromptGov bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, skill.ID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+		nextPV, err := qtx.NextPromptVersion(r.Context(), db.NextPromptVersionParams{Scope: "skill", ScopeID: skill.ID})
+		if err == nil {
+			_, _ = qtx.CreatePromptVersion(r.Context(), db.CreatePromptVersionParams{
+				WorkspaceID:   skill.WorkspaceID,
+				Scope:         "skill",
+				ScopeID:       skill.ID,
+				Version:       nextPV,
+				Content:       skill.Content,
+				ContentSha256: sha256Hex(skill.Content),
+				Source:        "edit",
+				ChangeNote:    "编辑技能",
+				AuthorUserID:  parseUUID(requestUserID(r)),
+				GateResult:    []byte("[]"),
+			})
+		}
+	}
+
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit")
 		return
@@ -2531,7 +2550,8 @@ func (h *Handler) UpsertSkillFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "skill not found")
 		return
 	}
-	sf, err := h.Queries.WithTx(tx).UpsertSkillFile(r.Context(), db.UpsertSkillFileParams{
+	qtx := h.Queries.WithTx(tx)
+	sf, err := qtx.UpsertSkillFile(r.Context(), db.UpsertSkillFileParams{
 		SkillID: skill.ID,
 		Path:    sanitizeNullBytes(req.Path),
 		Content: sanitizeNullBytes(req.Content),
@@ -2543,6 +2563,25 @@ func (h *Handler) UpsertSkillFile(w http.ResponseWriter, r *http.Request) {
 	if err := appendSkillVersion(r.Context(), tx, skill.ID, parseUUID(requestUserID(r)), "edit", nil); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record skill version")
 		return
+	}
+
+	var hasPromptGov bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, skill.ID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+		nextPV, err := qtx.NextPromptVersion(r.Context(), db.NextPromptVersionParams{Scope: "skill", ScopeID: skill.ID})
+		if err == nil {
+			_, _ = qtx.CreatePromptVersion(r.Context(), db.CreatePromptVersionParams{
+				WorkspaceID:   skill.WorkspaceID,
+				Scope:         "skill",
+				ScopeID:       skill.ID,
+				Version:       nextPV,
+				Content:       skill.Content,
+				ContentSha256: sha256Hex(skill.Content),
+				Source:        "edit",
+				ChangeNote:    "编辑技能",
+				AuthorUserID:  parseUUID(requestUserID(r)),
+				GateResult:    []byte("[]"),
+			})
+		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save skill file")
@@ -2584,13 +2623,33 @@ func (h *Handler) DeleteSkillFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "skill not found")
 		return
 	}
-	if err := h.Queries.WithTx(tx).DeleteSkillFile(r.Context(), file.ID); err != nil {
+	qtx := h.Queries.WithTx(tx)
+	if err := qtx.DeleteSkillFile(r.Context(), file.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete skill file")
 		return
 	}
 	if err := appendSkillVersion(r.Context(), tx, skill.ID, parseUUID(requestUserID(r)), "edit", nil); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record skill version")
 		return
+	}
+
+	var hasPromptGov bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, skill.ID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+		nextPV, err := qtx.NextPromptVersion(r.Context(), db.NextPromptVersionParams{Scope: "skill", ScopeID: skill.ID})
+		if err == nil {
+			_, _ = qtx.CreatePromptVersion(r.Context(), db.CreatePromptVersionParams{
+				WorkspaceID:   skill.WorkspaceID,
+				Scope:         "skill",
+				ScopeID:       skill.ID,
+				Version:       nextPV,
+				Content:       skill.Content,
+				ContentSha256: sha256Hex(skill.Content),
+				Source:        "edit",
+				ChangeNote:    "编辑技能",
+				AuthorUserID:  parseUUID(requestUserID(r)),
+				GateResult:    []byte("[]"),
+			})
+		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete skill file")

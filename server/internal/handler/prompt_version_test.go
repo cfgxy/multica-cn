@@ -809,4 +809,50 @@ func TestPromptGovernanceSwitchWritesBackAutopilotAndSkill(t *testing.T) {
 	if err != nil || fileContent != "v1-file" {
 		t.Fatalf("skill_file guide.txt = %q (err=%v) after switch, want v1-file restored", fileContent, err)
 	}
+
+	// Test identical body text with different supporting files across different historical nodes (RUYI-975 requirement 2)
+	testPool.Exec(context.Background(), `UPDATE skill SET content = 'skill v1 body' WHERE id = $1`, skillID)
+	testPool.Exec(context.Background(), `UPDATE skill_file SET content = 'v4-file' WHERE skill_id = $1 AND path = 'guide.txt'`, skillID)
+	testPool.Exec(context.Background(), `INSERT INTO skill_version (workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id) VALUES ($1, $2, 4, 'prompt-gov-switch-skill', '', 'skill v1 body', '{}'::jsonb, '[{"path":"guide.txt","content":"v4-file"}]'::jsonb, 'edit', $3)`, testWorkspaceID, skillID, testUserID)
+	testPool.Exec(context.Background(), `INSERT INTO prompt_version (workspace_id, scope, scope_id, version, content, content_sha256, source, change_note, author_user_id, gate_result) VALUES ($1, 'skill', $2, 4, 'skill v1 body', 'hash', 'edit', 'v4 same content different file', $3, '[]'::jsonb)`, testWorkspaceID, skillID, testUserID)
+
+	// Revert to v1 (must get v1-file, NOT v4-file even though content is identical)
+	code, raw = callPromptGov(t, testHandler.SwitchPromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions/1/switch", nil,
+		map[string]string{"scope": "skill", "scopeId": skillID, "version": "1"})
+	if code != http.StatusOK {
+		t.Fatalf("switch to v1: expected 200, got %d: %s", code, raw)
+	}
+	err = testPool.QueryRow(context.Background(), `SELECT content FROM skill_file WHERE skill_id = $1 AND path = 'guide.txt'`, skillID).Scan(&fileContent)
+	if err != nil || fileContent != "v1-file" {
+		t.Fatalf("skill_file guide.txt = %q (err=%v) after switch to v1, want v1-file restored", fileContent, err)
+	}
+
+	// Revert to v4 (must get v4-file, NOT v1-file even though content is identical)
+	code, raw = callPromptGov(t, testHandler.SwitchPromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions/4/switch", nil,
+		map[string]string{"scope": "skill", "scopeId": skillID, "version": "4"})
+	if code != http.StatusOK {
+		t.Fatalf("switch to v4: expected 200, got %d: %s", code, raw)
+	}
+	err = testPool.QueryRow(context.Background(), `SELECT content FROM skill_file WHERE skill_id = $1 AND path = 'guide.txt'`, skillID).Scan(&fileContent)
+	if err != nil || fileContent != "v4-file" {
+		t.Fatalf("skill_file guide.txt = %q (err=%v) after switch to v4, want v4-file restored", fileContent, err)
+	}
+
+	// Revert to v2 (must get v2-file and v2 body)
+	code, raw = callPromptGov(t, testHandler.SwitchPromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions/2/switch", nil,
+		map[string]string{"scope": "skill", "scopeId": skillID, "version": "2"})
+	if code != http.StatusOK {
+		t.Fatalf("switch to v2: expected 200, got %d: %s", code, raw)
+	}
+	err = testPool.QueryRow(context.Background(), `SELECT content FROM skill_file WHERE skill_id = $1 AND path = 'guide.txt'`, skillID).Scan(&fileContent)
+	if err != nil || fileContent != "v2-file" {
+		t.Fatalf("skill_file guide.txt = %q (err=%v) after switch to v2, want v2-file restored", fileContent, err)
+	}
+	dbfx.QueryRow(t, `SELECT content FROM skill WHERE id = $1`, skillID).Scan(&content)
+	if content != "skill v2 body" {
+		t.Fatalf("skill.content = %q after switch to v2, want v2 content", content)
+	}
 }

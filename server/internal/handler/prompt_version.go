@@ -718,8 +718,8 @@ func (h *Handler) commitPromptGovernanceVersion(w http.ResponseWriter, r *http.R
 
 	if scope == promptVersionScopeSkill && pw.source == "revert" && pw.sourceVer != nil {
 		var filesJSON []byte
-		err := tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND (version = $2 OR content = $3) ORDER BY (version = $2) DESC, version DESC LIMIT 1`,
-			scopeID, *pw.sourceVer, pw.content).Scan(&filesJSON)
+		err := tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND version = $2`,
+			scopeID, *pw.sourceVer).Scan(&filesJSON)
 		if err == nil {
 			var files []SkillVersionFile
 			if err := json.Unmarshal(filesJSON, &files); err == nil {

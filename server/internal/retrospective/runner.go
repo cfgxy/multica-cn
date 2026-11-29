@@ -361,13 +361,13 @@ func (r *Runner) watermark(ctx context.Context, workspaceID, issueID, runID stri
 	})
 }
 
-func (r *Runner) withTx(ctx context.Context, fn func(q *db.Queries) error) error {
+func (r *Runner) withTx(ctx context.Context, fn func(tx pgx.Tx, q *db.Queries) error) error {
 	tx, err := r.DB.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if err := fn(r.Queries.WithTx(tx)); err != nil {
+	if err := fn(tx, r.Queries.WithTx(tx)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -461,44 +461,57 @@ func (r *Runner) collectCarriers(ctx context.Context, workspaceID pgtype.UUID, s
 		seen[i.ProjectID] = true
 		projectIDs = append(projectIDs, i.ProjectID)
 	}
-	if len(projectIDs) == 0 {
-		return carriers
-	}
-	ids := make([]pgtype.UUID, 0, len(projectIDs))
-	for _, id := range projectIDs {
-		ids = append(ids, util.MustParseUUID(id))
-	}
-	names := map[string]string{}
-	rows, err := r.Queries.ListProjectCarrierNames(ctx, db.ListProjectCarrierNamesParams{
-		WorkspaceID: workspaceID,
-		Column2:     ids,
-	})
-	if err != nil {
-		slog.Warn("retrospective: project carrier name lookup failed",
-			"workspace_id", util.UUIDToString(workspaceID), "error", err)
-	} else {
-		for _, row := range rows {
-			names[util.UUIDToString(row.ID)] = row.Name
+	if len(projectIDs) > 0 {
+		ids := make([]pgtype.UUID, 0, len(projectIDs))
+		for _, id := range projectIDs {
+			ids = append(ids, util.MustParseUUID(id))
 		}
-	}
-	for _, id := range projectIDs {
-		content, err := r.Queries.GetProjectPromptContent(ctx, db.GetProjectPromptContentParams{
-			ID:          util.MustParseUUID(id),
+		names := map[string]string{}
+		rows, err := r.Queries.ListProjectCarrierNames(ctx, db.ListProjectCarrierNamesParams{
 			WorkspaceID: workspaceID,
+			Column2:     ids,
 		})
 		if err != nil {
-			slog.Warn("retrospective: project carrier read failed",
-				"project_id", id, "error", err)
-			continue
+			slog.Warn("retrospective: project carrier name lookup failed",
+				"workspace_id", util.UUIDToString(workspaceID), "error", err)
+		} else {
+			for _, row := range rows {
+				names[util.UUIDToString(row.ID)] = row.Name
+			}
 		}
-		carriers = append(carriers, TaskContextCarrier{
-			Scope:         "project",
-			ScopeID:       id,
-			Name:          truncateRunes(names[id], maxSectionNameRunes),
-			Sections:      carrierSections(content),
-			StaticClauses: staticClausesFor(content),
-			Clauses:       clausesFor("project", id),
-		})
+		for _, id := range projectIDs {
+			content, err := r.Queries.GetProjectPromptContent(ctx, db.GetProjectPromptContentParams{
+				ID:          util.MustParseUUID(id),
+				WorkspaceID: workspaceID,
+			})
+			if err != nil {
+				slog.Warn("retrospective: project carrier read failed",
+					"project_id", id, "error", err)
+				continue
+			}
+			carriers = append(carriers, TaskContextCarrier{
+				Scope:         "project",
+				ScopeID:       id,
+				Name:          truncateRunes(names[id], maxSectionNameRunes),
+				Sections:      carrierSections(content),
+				StaticClauses: staticClausesFor(content),
+				Clauses:       clausesFor("project", id),
+			})
+		}
+	}
+	if skillRows, err := r.Queries.ListSkillsByWorkspace(ctx, workspaceID); err != nil {
+		slog.Warn("retrospective: skill carrier read failed",
+			"workspace_id", util.UUIDToString(workspaceID), "error", err)
+	} else {
+		for _, s := range skillRows {
+			carriers = append(carriers, TaskContextCarrier{
+				Scope:         "skill",
+				ScopeID:       util.UUIDToString(s.ID),
+				Name:          truncateRunes(s.Name, maxSectionNameRunes),
+				Sections:      carrierSections(s.Content),
+				StaticClauses: staticClausesFor(s.Content),
+			})
+		}
 	}
 	return carriers
 }
