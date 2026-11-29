@@ -30,9 +30,11 @@ status="$(jq -r '.status // "stopped"' <<<"$status_json")"
 daemon_pid="$(jq -r '.pid // 0' <<<"$status_json")"
 active_tasks="$(jq -r '(.active_task_count // 0) + (.running_task_count // 0) + (.resource_wait_task_count // 0)' <<<"$status_json")"
 
+# Operator-requested updates always restart. Active tasks are interrupted; the
+# binary on disk is already the new build, so refusing restart only leaves a
+# half-updated daemon (new inode, old process) which is worse than a clean cut.
 if [[ "$active_tasks" != "0" ]]; then
-  echo "ERROR: daemon profile $profile still has $active_tasks active/running/waiting task(s); binary updated, restart skipped" >&2
-  exit 1
+  echo "WARN: daemon profile $profile has $active_tasks active/running/waiting task(s); restart proceeds and will interrupt them" >&2
 fi
 
 wait_for_systemd_restart() {
