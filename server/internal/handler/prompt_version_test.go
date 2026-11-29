@@ -856,3 +856,56 @@ func TestPromptGovernanceSwitchWritesBackAutopilotAndSkill(t *testing.T) {
 		t.Fatalf("skill.content = %q after switch to v2, want v2 content", content)
 	}
 }
+
+func TestSkillMutationsSyncPromptVersionAndFallbackRollback(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+
+	skillID := dbfx.Insert(t, "skill", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"name":         "prompt-gov-diverged-skill",
+		"content":      "skill v1 old body",
+		"config":       testutil.Raw("'{}'::jsonb"),
+	})
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM prompt_version WHERE scope = 'skill' AND scope_id = $1`, skillID)
+		testPool.Exec(context.Background(), `DELETE FROM skill_file WHERE skill_id = $1`, skillID)
+		testPool.Exec(context.Background(), `DELETE FROM skill_version WHERE skill_id = $1`, skillID)
+		testPool.Exec(context.Background(), `DELETE FROM skill WHERE id = $1`, skillID)
+	})
+
+	// Pre-existing historical versions in skill_version: v1, v2, v3
+	testPool.Exec(context.Background(), `INSERT INTO skill_version (workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id) VALUES ($1, $2, 1, 'diverged', '', 'skill v1 old body', '{}'::jsonb, '[]'::jsonb, 'create', $3)`, testWorkspaceID, skillID, testUserID)
+	testPool.Exec(context.Background(), `INSERT INTO skill_version (workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id) VALUES ($1, $2, 2, 'diverged', '', 'skill v2 mid body', '{}'::jsonb, '[]'::jsonb, 'edit', $3)`, testWorkspaceID, skillID, testUserID)
+	testPool.Exec(context.Background(), `INSERT INTO skill_version (workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id) VALUES ($1, $2, 3, 'diverged', '', 'skill v3 target body', '{}'::jsonb, '[{"path":"config.json","content":"v3-config"}]'::jsonb, 'edit', $3)`, testWorkspaceID, skillID, testUserID)
+	testPool.Exec(context.Background(), `INSERT INTO skill_file (skill_id, path, content) VALUES ($1, 'config.json', 'v3-config')`, skillID)
+	testPool.Exec(context.Background(), `UPDATE skill SET content = 'skill v3 target body' WHERE id = $1`, skillID)
+
+	// In prompt_version, prompt governance starts at v1 with "skill v3 target body"
+	testPool.Exec(context.Background(), `INSERT INTO prompt_version (workspace_id, scope, scope_id, version, content, content_sha256, source, change_note, author_user_id, gate_result) VALUES ($1, 'skill', $2, 1, 'skill v3 target body', 'hash', 'import', 'v1 baseline', $3, '[]'::jsonb)`, testWorkspaceID, skillID, testUserID)
+
+	// Save v2 in prompt governance
+	code, raw := callPromptGov(t, testHandler.SavePromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions",
+		map[string]any{"content": "skill v4 temporary text", "change_note": "v2 edit"},
+		map[string]string{"scope": "skill", "scopeId": skillID})
+	if code != http.StatusOK {
+		t.Fatalf("save prompt gov v2: expected 200, got %d: %s", code, raw)
+	}
+
+	// Now switch back to prompt_version v1 (whose content is "skill v3 target body", but in skill_version it is v3)
+	code, raw = callPromptGov(t, testHandler.SwitchPromptGovernanceVersion, http.MethodPost,
+		"/api/prompt-governance/skill/"+skillID+"/versions/1/switch", nil,
+		map[string]string{"scope": "skill", "scopeId": skillID, "version": "1"})
+	if code != http.StatusOK {
+		t.Fatalf("switch back to v1: expected 200, got %d: %s", code, raw)
+	}
+
+	// Verify that the fallback content matching accurately restored "config.json" from skill_version v3
+	var fileContent string
+	err := testPool.QueryRow(context.Background(), `SELECT content FROM skill_file WHERE skill_id = $1 AND path = 'config.json'`, skillID).Scan(&fileContent)
+	if err != nil || fileContent != "v3-config" {
+		t.Fatalf("config.json = %q (err=%v) after fallback switch, want v3-config restored", fileContent, err)
+	}
+}

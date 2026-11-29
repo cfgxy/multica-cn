@@ -685,6 +685,14 @@ func (r *Runner) upsertDraft(ctx context.Context, workspaceID, runID, issueID st
 			var targetSkillID pgtype.UUID
 			var targetVersion int32
 			if err == nil {
+				// Lock skill row to prevent race conditions and serialize versioning
+				if _, lockErr := q.LockSkillForPromptVersion(ctx, db.LockSkillForPromptVersionParams{
+					ID:          existingSkill.ID,
+					WorkspaceID: util.MustParseUUID(workspaceID),
+				}); lockErr != nil {
+					return fmt.Errorf("failed to lock skill for retrospective update: %w", lockErr)
+				}
+
 				// Skill exists: revise/update it
 				if d.ChangeKind == "add_clause" {
 					stats.DuplicatesSkipped++
@@ -720,22 +728,34 @@ func (r *Runner) upsertDraft(ctx context.Context, workspaceID, runID, issueID st
 					return fmt.Errorf("failed to append skill_version: %w", err)
 				}
 
-				nextPV, err := q.NextPromptVersion(ctx, db.NextPromptVersionParams{Scope: "skill", ScopeID: targetSkillID})
-				if err == nil {
-					if _, err := q.CreatePromptVersion(ctx, db.CreatePromptVersionParams{
+				var hasPromptGov bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, targetSkillID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+					nextPV, err := q.NextPromptVersion(ctx, db.NextPromptVersionParams{Scope: "skill", ScopeID: targetSkillID})
+					if err == nil {
+						if _, err := q.CreatePromptVersion(ctx, db.CreatePromptVersionParams{
+							WorkspaceID:   updatedSkill.WorkspaceID,
+							Scope:         "skill",
+							ScopeID:       targetSkillID,
+							Version:       nextPV,
+							Content:       updatedSkill.Content,
+							ContentSha256: sha256Hex(updatedSkill.Content),
+							Source:        "edit",
+							ChangeNote:    "复盘经验更新技能",
+							AuthorUserID:  updatedSkill.CreatedBy,
+							GateResult:    []byte("[]"),
+						}); err != nil {
+							return fmt.Errorf("failed to create prompt_version: %w", err)
+						}
+					}
+				} else {
+					_ = q.InsertPromptVersionBaselineIfAbsent(ctx, db.InsertPromptVersionBaselineIfAbsentParams{
 						WorkspaceID:   updatedSkill.WorkspaceID,
 						Scope:         "skill",
 						ScopeID:       targetSkillID,
-						Version:       nextPV,
 						Content:       updatedSkill.Content,
 						ContentSha256: sha256Hex(updatedSkill.Content),
-						Source:        "edit",
-						ChangeNote:    "复盘经验更新技能",
-						AuthorUserID:  updatedSkill.CreatedBy,
-						GateResult:    []byte("[]"),
-					}); err != nil {
-						return fmt.Errorf("failed to create prompt_version: %w", err)
-					}
+						ChangeNote:    "v1 基线：复盘更新时补齐基线",
+					})
 				}
 			} else if errors.Is(err, pgx.ErrNoRows) {
 				// Skill does not exist: create it

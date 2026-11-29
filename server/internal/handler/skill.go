@@ -670,6 +670,8 @@ func (h *Handler) UpdateSkill(w http.ResponseWriter, r *http.Request) {
 				GateResult:    []byte("[]"),
 			})
 		}
+	} else {
+		_ = seedPromptVersionV1(r.Context(), qtx, promptVersionScopeSkill, skill.WorkspaceID, skill.ID, skill.Content)
 	}
 
 	if err := tx.Commit(r.Context()); err != nil {
@@ -2582,6 +2584,8 @@ func (h *Handler) UpsertSkillFile(w http.ResponseWriter, r *http.Request) {
 				GateResult:    []byte("[]"),
 			})
 		}
+	} else {
+		_ = seedPromptVersionV1(r.Context(), qtx, promptVersionScopeSkill, skill.WorkspaceID, skill.ID, skill.Content)
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save skill file")
@@ -2650,6 +2654,8 @@ func (h *Handler) DeleteSkillFile(w http.ResponseWriter, r *http.Request) {
 				GateResult:    []byte("[]"),
 			})
 		}
+	} else {
+		_ = seedPromptVersionV1(r.Context(), qtx, promptVersionScopeSkill, skill.WorkspaceID, skill.ID, skill.Content)
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete skill file")
