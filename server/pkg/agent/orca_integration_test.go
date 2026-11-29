@@ -135,7 +135,12 @@ func TestOrcaExecuteAutoCleanupIntegration(t *testing.T) {
 		t.Fatalf("expected completed status, got %s (err: %s)", res.Status, res.Error)
 	}
 
-	// Immediately after Execute yields final Result, the auto-registered repo must be cleaned up!
+	// Stop session to release dynamic lease and tear down worker
+	if err := backend.StopSession(ctx, res.SessionID); err != nil {
+		t.Fatalf("StopSession failed: %v", err)
+	}
+
+	// Immediately after session is stopped, the auto-registered repo must be cleaned up!
 	afterRepos := queryOrcaRepoPaths(t, execPath, cfg)
 	if len(afterRepos) != len(baselineRepos) {
 		t.Errorf("repo list baseline mismatch after Execute: expected %d repos, got %d (%v vs %v)",
@@ -145,5 +150,98 @@ func TestOrcaExecuteAutoCleanupIntegration(t *testing.T) {
 		if p == cleanTmp {
 			t.Errorf("temp dir %s still present in repo list after Execute finished", cleanTmp)
 		}
+	}
+}
+
+func TestOrcaContinuousSessionIntegration(t *testing.T) {
+	requireRealAgentSmoke(t)
+
+	cfg := Config{}
+	execPath, err := resolveOrcaExecutablePath(cfg)
+	if err != nil {
+		t.Skipf("skipping integration test: orca executable not found: %v", err)
+	}
+
+	baselineRepos := queryOrcaRepoPaths(t, execPath, cfg)
+
+	tmpDir := t.TempDir()
+	cleanTmp := filepath.Clean(tmpDir)
+
+	backend := &orcaBackend{cfg: cfg}
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	// Round 1: Cold start with --keep-open on dynamically registered directory
+	t.Logf("starting round 1 cold start on %s", cleanTmp)
+	round1Start := time.Now()
+	sess1, err := backend.Execute(ctx, "echo round 1: continuous session baseline", ExecOptions{
+		Cwd: cleanTmp,
+	})
+	if err != nil {
+		t.Fatalf("round 1 execute failed: %v", err)
+	}
+	res1 := <-sess1.Result
+	round1Dur := time.Since(round1Start)
+	if res1.Status != "completed" {
+		t.Fatalf("round 1 expected completed, got %s (err: %s)", res1.Status, res1.Error)
+	}
+	if res1.SessionID == "" {
+		t.Fatalf("round 1 expected non-empty SessionID")
+	}
+	t.Logf("round 1 finished in %v with SessionID: %s", round1Dur, res1.SessionID)
+
+	// Verify repo is still registered during active session (kept open)
+	activeRepos := queryOrcaRepoPaths(t, execPath, cfg)
+	if len(activeRepos) != len(baselineRepos)+1 {
+		t.Errorf("expected repo count %d during active continuous session, got %d", len(baselineRepos)+1, len(activeRepos))
+	}
+
+	// Round 2: Warm reuse via orchestration send to same worker dispatch
+	t.Logf("starting round 2 warm reuse targeting dispatch %s", res1.SessionID)
+	round2Start := time.Now()
+	sess2, err := backend.Execute(ctx, "echo round 2: context retained verification", ExecOptions{
+		Cwd:             cleanTmp,
+		ResumeSessionID: res1.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("round 2 execute failed: %v", err)
+	}
+	res2 := <-sess2.Result
+	round2Dur := time.Since(round2Start)
+	if res2.Status != "completed" {
+		t.Fatalf("round 2 expected completed, got %s (err: %s)", res2.Status, res2.Error)
+	}
+	if res2.SessionID == "" {
+		t.Fatalf("round 2 expected non-empty SessionID")
+	}
+	t.Logf("round 2 finished in %v with SessionID: %s", round2Dur, res2.SessionID)
+
+	// Round 3: Clean up session and verify resource zero-leak
+	if err := backend.StopSession(ctx, res2.SessionID); err != nil {
+		t.Fatalf("StopSession failed: %v", err)
+	}
+
+	afterRepos := queryOrcaRepoPaths(t, execPath, cfg)
+	if len(afterRepos) != len(baselineRepos) {
+		t.Errorf("repo list baseline mismatch after StopSession: expected %d repos, got %d (%v vs %v)",
+			len(baselineRepos), len(afterRepos), baselineRepos, afterRepos)
+	}
+	for _, p := range afterRepos {
+		if p == cleanTmp {
+			t.Errorf("temp dir %s still present in repo list after StopSession", cleanTmp)
+		}
+	}
+
+	// Round 4: Negative test - resuming the stopped session must report ResumeRejected
+	sess4, err := backend.Execute(ctx, "echo round 4 should reject", ExecOptions{
+		Cwd:             cleanTmp,
+		ResumeSessionID: res2.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("round 4 execute call unexpected error: %v", err)
+	}
+	res4 := <-sess4.Result
+	if res4.Status != "failed" || !res4.ResumeRejected {
+		t.Errorf("expected round 4 to fail with ResumeRejected=true, got status=%s rejected=%v", res4.Status, res4.ResumeRejected)
 	}
 }
