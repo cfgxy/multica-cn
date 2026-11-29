@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -104,6 +105,7 @@ type orcaActiveSession struct {
 	selector   string
 	cleanup    func()
 	createdAt  time.Time
+	busy       bool
 }
 
 var (
@@ -156,6 +158,7 @@ func createLeaseRelease(lease *orcaDynamicLease, execPath string, cfg Config) fu
 				delete(orcaCoordTerminals, lease.selector)
 				cleanCtx, cancelClean := context.WithTimeout(context.Background(), 5*time.Second)
 				closeCmd := cfg.commandAt(execPath).exec(cleanCtx, "terminal", "close", "--terminal", coordHandle, "--tab", "--json")
+				closeCmd.Env = buildOrcaEnv(cfg.Env)
 				_, _ = outputOwned(closeCmd, cfg.Logger)
 				cancelClean()
 			}
@@ -182,6 +185,7 @@ func ensureCoordinatorTerminal(ctx context.Context, execPath, worktreeSelector s
 
 	if handle, ok := orcaCoordTerminals[worktreeSelector]; ok && handle != "" {
 		showCmd := cfg.commandAt(execPath).exec(ctx, "terminal", "show", "--terminal", handle, "--json")
+		showCmd.Env = buildOrcaEnv(cfg.Env)
 		showBytes, err := outputOwned(showCmd, cfg.Logger)
 		if err == nil {
 			var showOut struct {
@@ -194,6 +198,7 @@ func ensureCoordinatorTerminal(ctx context.Context, execPath, worktreeSelector s
 	}
 
 	createCmd := cfg.commandAt(execPath).exec(ctx, "terminal", "create", "--worktree", worktreeSelector, "--title", "multica-coordinator", "--json")
+	createCmd.Env = buildOrcaEnv(cfg.Env)
 	createBytes, err := outputOwned(createCmd, cfg.Logger)
 	if err != nil {
 		return "", fmt.Errorf("orca terminal create failed: %w", err)
@@ -417,6 +422,23 @@ func resolveOrcaWorktreeSelector(ctx context.Context, execPath, cwd string, cfg 
 		return "", nil, fmt.Errorf("orca worktree selector failed for %q (%s): %s", cleanCwd, reShowOut.Error.Code, reShowOut.Error.Message)
 	}
 	return "", nil, fmt.Errorf("orca worktree selector failed for %q: selector_not_found", cleanCwd)
+}
+
+// buildOrcaEnv strips any outer Orca agent session variables from the environment
+// to ensure Multica operates as an independent orchestrator and is never fenced by an outer session.
+func buildOrcaEnv(extra map[string]string) []string {
+	env := os.Environ()
+	filtered := make([]string, 0, len(env))
+	for _, e := range env {
+		if strings.HasPrefix(e, "ORCA_AGENT_SESSION_ID=") ||
+			strings.HasPrefix(e, "ORCA_STRUCTURED_SESSION=") ||
+			strings.HasPrefix(e, "ORCA_AGENT_SESSION_SPAWN_TOKEN=") ||
+			strings.HasPrefix(e, "ORCA_PI_BACKGROUND_WORK_DIR=") {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	return mergeEnv(filtered, extra)
 }
 
 func buildOrcaLaunchArgs(prompt string, opts ExecOptions, worktreeSelector ...string) []string {
@@ -665,50 +687,88 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		startTime := time.Now()
 		var activeDispatchID string
 
+		var finishOnce sync.Once
 		finish := func(r Result) {
-			if r.Status == "completed" && r.SessionID != "" {
+			finishOnce.Do(func() {
 				orcaSessionMu.Lock()
-				if opts.ResumeSessionID != "" && opts.ResumeSessionID != r.SessionID {
+				if opts.ResumeSessionID != "" {
 					if oldSess, ok := orcaActiveSessions[opts.ResumeSessionID]; ok {
-						if worktreeCleanup != nil && oldSess.cleanup != nil {
-							// Release old session's dynamic lease reference to keep 1:1 balance
-							// for the ongoing continuous session.
-							oldSess.cleanup()
-						} else if worktreeCleanup == nil && oldSess.cleanup != nil {
-							worktreeCleanup = oldSess.cleanup
+						oldSess.busy = false
+						if r.Status == "completed" && opts.ResumeSessionID != r.SessionID {
+							if worktreeCleanup != nil && oldSess.cleanup != nil {
+								// Release old session's dynamic lease reference to keep 1:1 balance
+								// for the ongoing continuous session.
+								oldSess.cleanup()
+							} else if worktreeCleanup == nil && oldSess.cleanup != nil {
+								worktreeCleanup = oldSess.cleanup
+							}
+							delete(orcaActiveSessions, opts.ResumeSessionID)
 						}
-						delete(orcaActiveSessions, opts.ResumeSessionID)
 					}
 				}
-				orcaActiveSessions[r.SessionID] = &orcaActiveSession{
-					dispatchID: r.SessionID,
-					targetDir:  filepath.Clean(opts.Cwd),
-					selector:   worktreeSelector,
-					cleanup:    worktreeCleanup,
-					createdAt:  time.Now(),
-				}
-				orcaSessionMu.Unlock()
-			} else {
-				if worktreeCleanup != nil {
-					worktreeCleanup()
-				}
-				if r.SessionID != "" {
-					orcaSessionMu.Lock()
-					delete(orcaActiveSessions, r.SessionID)
+
+				if r.Status == "completed" && r.SessionID != "" {
+					orcaActiveSessions[r.SessionID] = &orcaActiveSession{
+						dispatchID: r.SessionID,
+						targetDir:  filepath.Clean(opts.Cwd),
+						selector:   worktreeSelector,
+						cleanup:    worktreeCleanup,
+						createdAt:  time.Now(),
+						busy:       false,
+					}
 					orcaSessionMu.Unlock()
+				} else {
+					if r.SessionID != "" {
+						delete(orcaActiveSessions, r.SessionID)
+					}
+					orcaSessionMu.Unlock()
+					if worktreeCleanup != nil {
+						worktreeCleanup()
+					}
 				}
-			}
-			resCh <- r
+				resCh <- r
+			})
 		}
 
 		// 1. Warm resume: try orchestration send to live worker dispatch
 		if opts.ResumeSessionID != "" {
+			orcaSessionMu.Lock()
+			oldSess, hasOldSess := orcaActiveSessions[opts.ResumeSessionID]
+			if hasOldSess {
+				if oldSess.busy {
+					orcaSessionMu.Unlock()
+					finish(Result{
+						Status:         "failed",
+						ResumeRejected: true,
+						SessionID:      opts.ResumeSessionID,
+						Error:          fmt.Sprintf("orca worker session %q is currently busy with another execution", opts.ResumeSessionID),
+						DurationMs:     time.Since(startTime).Milliseconds(),
+					})
+					return
+				}
+				if opts.Cwd != "" && oldSess.targetDir != "" && oldSess.targetDir != filepath.Clean(opts.Cwd) {
+					orcaSessionMu.Unlock()
+					finish(Result{
+						Status:         "failed",
+						ResumeRejected: true,
+						SessionID:      opts.ResumeSessionID,
+						Error:          fmt.Sprintf("orca worker session %q belongs to %q, cannot resume in %q", opts.ResumeSessionID, oldSess.targetDir, opts.Cwd),
+						DurationMs:     time.Since(startTime).Milliseconds(),
+					})
+					return
+				}
+				oldSess.busy = true
+			}
+			orcaSessionMu.Unlock()
+
 			showCmd := b.cfg.commandAt(execPath).exec(runCtx, "orchestration", "worker-show", "--dispatch", opts.ResumeSessionID, "--json")
+			showCmd.Env = buildOrcaEnv(b.cfg.Env)
 			showBytes, showErr := outputOwned(showCmd, b.cfg.Logger)
 			var showOut orcaWorkerShowOutput
 			var liveness string
 			var termState string
 			var handedOnTo string
+			var workerState string
 			if showErr == nil && json.Unmarshal(showBytes, &showOut) == nil && showOut.OK {
 				liveness = strings.ToLower(showOut.Result.Liveness)
 				if liveness == "" {
@@ -719,12 +779,16 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 					termState = strings.ToLower(showOut.Result.Dispatch.TerminalState)
 				}
 				handedOnTo = showOut.Result.HandedOnTo
+				workerState = strings.ToLower(showOut.Result.State)
+				if workerState == "" {
+					workerState = strings.ToLower(showOut.Result.Dispatch.State)
+				}
 			}
 
 			if showErr != nil || !showOut.OK ||
 				liveness == "dead" || liveness == "exited" ||
 				termState == "closed" || termState == "released" ||
-				handedOnTo != "" {
+				handedOnTo != "" || workerState == "cancelled" {
 				finish(Result{
 					Status:         "failed",
 					ResumeRejected: true,
@@ -763,7 +827,7 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if opts.Cwd != "" {
 				sendCmd.Dir = opts.Cwd
 			}
-			sendCmd.Env = buildEnv(b.cfg.Env)
+			sendCmd.Env = buildOrcaEnv(b.cfg.Env)
 
 			sendBytes, sendErr := outputOwned(sendCmd, b.cfg.Logger)
 			var sendOut orcaSendOutput
@@ -814,7 +878,7 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if opts.Cwd != "" {
 				startCmd.Dir = opts.Cwd
 			}
-			startCmd.Env = buildEnv(b.cfg.Env)
+			startCmd.Env = buildOrcaEnv(b.cfg.Env)
 
 			startBytes, startErr := outputOwned(startCmd, b.cfg.Logger)
 			var startOut orcaWorkerStartOutput
@@ -861,10 +925,22 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			select {
 			case <-runCtx.Done():
 				stopCmd := b.cfg.commandAt(execPath).exec(context.Background(), "orchestration", "worker-stop", "--dispatch", activeDispatchID, "--json")
+				stopCmd.Env = buildOrcaEnv(b.cfg.Env)
 				_, _ = outputOwned(stopCmd, b.cfg.Logger)
+				relCmd := b.cfg.commandAt(execPath).exec(context.Background(), "orchestration", "worker-release", "--dispatch", activeDispatchID, "--json")
+				relCmd.Env = buildOrcaEnv(b.cfg.Env)
+				_, _ = outputOwned(relCmd, b.cfg.Logger)
+
+				status := "cancelled"
+				errMsg := ""
+				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+					status = "timeout"
+					errMsg = "orca worker session timed out"
+				}
 
 				finish(Result{
-					Status:     "cancelled",
+					Status:     status,
+					Error:      errMsg,
 					SessionID:  activeDispatchID,
 					Output:     finalOutput,
 					DurationMs: time.Since(startTime).Milliseconds(),
@@ -874,6 +950,7 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			}
 
 			readCmd := b.cfg.commandAt(execPath).exec(runCtx, "orchestration", "worker-read", "--dispatch", activeDispatchID, "--json")
+			readCmd.Env = buildOrcaEnv(b.cfg.Env)
 			readBytes, err := outputOwned(readCmd, b.cfg.Logger)
 			if err != nil {
 				continue
@@ -996,7 +1073,11 @@ func (b *orcaBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		}
 
 		stopCmd := b.cfg.commandAt(execPath).exec(context.Background(), "orchestration", "worker-stop", "--dispatch", activeDispatchID, "--json")
+		stopCmd.Env = buildOrcaEnv(b.cfg.Env)
 		_, _ = outputOwned(stopCmd, b.cfg.Logger)
+		relCmd := b.cfg.commandAt(execPath).exec(context.Background(), "orchestration", "worker-release", "--dispatch", activeDispatchID, "--json")
+		relCmd.Env = buildOrcaEnv(b.cfg.Env)
+		_, _ = outputOwned(relCmd, b.cfg.Logger)
 
 		finish(Result{
 			Status:     "timeout",
@@ -1024,9 +1105,11 @@ func (b *orcaBackend) StopSession(ctx context.Context, sessionID string) error {
 	}
 
 	stopCmd := b.cfg.commandAt(execPath).exec(ctx, "orchestration", "worker-stop", "--dispatch", sessionID, "--json")
+	stopCmd.Env = buildOrcaEnv(b.cfg.Env)
 	_, _ = outputOwned(stopCmd, b.cfg.Logger)
 
 	relCmd := b.cfg.commandAt(execPath).exec(ctx, "orchestration", "worker-release", "--dispatch", sessionID, "--json")
+	relCmd.Env = buildOrcaEnv(b.cfg.Env)
 	_, _ = outputOwned(relCmd, b.cfg.Logger)
 
 	orcaSessionMu.Lock()

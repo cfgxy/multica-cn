@@ -1115,3 +1115,202 @@ exit 1
 		t.Fatalf("expected setup-delete count 2 after Run C releases, got %d", cnt)
 	}
 }
+
+func TestOrcaCrossDirectoryResumeRejected(t *testing.T) {
+	resetOrcaWorktreeStateForTest()
+	tmpDir := t.TempDir()
+	dirA := filepath.Join(tmpDir, "repo-a")
+	dirB := filepath.Join(tmpDir, "repo-b")
+	_ = os.MkdirAll(dirA, 0755)
+	_ = os.MkdirAll(dirB, 0755)
+
+	orcaSessionMu.Lock()
+	orcaActiveSessions["session-repo-a"] = &orcaActiveSession{
+		dispatchID: "session-repo-a",
+		targetDir:  dirA,
+		selector:   "path:" + dirA,
+		createdAt:  time.Now(),
+	}
+	orcaSessionMu.Unlock()
+
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+	script := `#!/bin/sh
+if [ "$1" = "terminal" ] && [ "$2" = "create" ]; then
+  echo '{"id":"t-1","ok":true,"result":{"handle":"term_coord_123"}}'
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"path:'"$dirB"'"}}}}'
+  exit 0
+fi
+exit 0
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+	backend := &orcaBackend{cfg: Config{ExecutablePath: fakeOrca}}
+
+	sess, err := backend.Execute(context.Background(), "test prompt", ExecOptions{
+		Cwd:             dirB,
+		ResumeSessionID: "session-repo-a",
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	res := <-sess.Result
+	if res.Status != "failed" || !res.ResumeRejected {
+		t.Fatalf("expected failed with ResumeRejected=true on cross-directory resume, got status=%s rejected=%v", res.Status, res.ResumeRejected)
+	}
+	if !strings.Contains(res.Error, "cannot resume in") {
+		t.Errorf("expected error message to explain cross-directory mismatch, got: %s", res.Error)
+	}
+}
+
+func TestOrcaConcurrentSessionBusyRejection(t *testing.T) {
+	resetOrcaWorktreeStateForTest()
+	tmpDir := t.TempDir()
+	testDir := filepath.Join(tmpDir, "test-repo")
+	_ = os.MkdirAll(testDir, 0755)
+
+	orcaSessionMu.Lock()
+	orcaActiveSessions["busy-session-123"] = &orcaActiveSession{
+		dispatchID: "busy-session-123",
+		targetDir:  testDir,
+		selector:   "path:" + testDir,
+		createdAt:  time.Now(),
+		busy:       true, // Session is already executing
+	}
+	orcaSessionMu.Unlock()
+
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+	script := `#!/bin/sh
+if [ "$1" = "terminal" ] && [ "$2" = "create" ]; then
+  echo '{"id":"t-1","ok":true,"result":{"handle":"term_coord_123"}}'
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"path:'"$testDir"'"}}}}'
+  exit 0
+fi
+exit 0
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+	backend := &orcaBackend{cfg: Config{ExecutablePath: fakeOrca}}
+
+	sess, err := backend.Execute(context.Background(), "concurrent prompt", ExecOptions{
+		Cwd:             testDir,
+		ResumeSessionID: "busy-session-123",
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	res := <-sess.Result
+	if res.Status != "failed" || !res.ResumeRejected {
+		t.Fatalf("expected failed with ResumeRejected=true on busy session, got status=%s rejected=%v", res.Status, res.ResumeRejected)
+	}
+	if !strings.Contains(res.Error, "currently busy") {
+		t.Errorf("expected error message to state session is busy, got: %s", res.Error)
+	}
+}
+
+func TestOrcaCancelledStateRejection(t *testing.T) {
+	resetOrcaWorktreeStateForTest()
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+
+	script := `#!/bin/sh
+if [ "$1" = "terminal" ] && [ "$2" = "create" ]; then
+  echo '{"id":"t-1","ok":true,"result":{"handle":"term_coord_123"}}'
+  exit 0
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-show" ]; then
+  echo '{"id":"show-1","ok":true,"result":{"dispatchId":"ctx_cancelled_123","state":"cancelled","stage":"settled","liveness":"live","terminalState":"retained"}}'
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt:test"}}}}'
+  exit 0
+fi
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+	backend := &orcaBackend{cfg: Config{ExecutablePath: fakeOrca}}
+
+	sess, err := backend.Execute(context.Background(), "prompt", ExecOptions{
+		ResumeSessionID: "ctx_cancelled_123",
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	res := <-sess.Result
+	if res.Status != "failed" || !res.ResumeRejected {
+		t.Fatalf("expected failed with ResumeRejected=true on cancelled worker state, got status=%s rejected=%v", res.Status, res.ResumeRejected)
+	}
+}
+
+func TestOrcaContextTimeoutDistinction(t *testing.T) {
+	resetOrcaWorktreeStateForTest()
+	tmpDir := t.TempDir()
+	fakeOrca := filepath.Join(tmpDir, "fake-orca")
+	stoppedFile := filepath.Join(tmpDir, "worker_stopped")
+	releasedFile := filepath.Join(tmpDir, "worker_released")
+
+	script := `#!/bin/sh
+if [ "$1" = "terminal" ] && [ "$2" = "create" ]; then
+  echo '{"id":"t-1","ok":true,"result":{"handle":"term_coord_123"}}'
+  exit 0
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-start" ]; then
+  echo '{"id":"start-1","ok":true,"result":{"dispatchId":"session-timeout-dist-123","taskId":"task-timeout","terminal":"structworker_t","keptOpen":true}}'
+  exit 0
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-read" ]; then
+  # Still running
+  echo '{"id":"read-1","ok":true,"result":{"dispatchId":"session-timeout-dist-123","transcript":{"messages":[]},"projection":{"stage":{"detail":"working"}}}}'
+  exit 0
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-stop" ]; then
+  touch "` + stoppedFile + `"
+  echo '{"id":"stop-1","ok":true,"result":{"dispatchId":"session-timeout-dist-123"}}'
+  exit 0
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-release" ]; then
+  touch "` + releasedFile + `"
+  echo '{"id":"rel-1","ok":true,"result":{"dispatchId":"session-timeout-dist-123"}}'
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "show" ]; then
+  echo '{"id":"wt-1","ok":true,"result":{"worktree":{"id":"wt-123","address":{"worktree":"identity:wt:test"}}}}'
+  exit 0
+fi
+exit 1
+`
+	writeTestExecutable(t, fakeOrca, []byte(script))
+	backend := &orcaBackend{cfg: Config{ExecutablePath: fakeOrca}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1100*time.Millisecond)
+	defer cancel()
+
+	sess, err := backend.Execute(ctx, "timeout test", ExecOptions{
+		Timeout: 1100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	res := <-sess.Result
+	if res.Status != "timeout" {
+		t.Fatalf("expected status 'timeout' for deadline exceeded, got %q", res.Status)
+	}
+	if !strings.Contains(res.Error, "timed out") {
+		t.Errorf("expected error message to mention timed out, got: %s", res.Error)
+	}
+
+	if _, err := os.Stat(stoppedFile); err != nil {
+		t.Errorf("expected worker-stop to be called on timeout")
+	}
+	if _, err := os.Stat(releasedFile); err != nil {
+		t.Errorf("expected worker-release to be called on timeout")
+	}
+}
