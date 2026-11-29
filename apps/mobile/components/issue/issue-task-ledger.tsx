@@ -70,7 +70,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
           <View className="flex-row items-center gap-1 rounded-full bg-amber-500/15 border border-amber-500/30 px-2 py-0.5">
             <Ionicons name="time" size={12} color="#f59e0b" />
             <Text className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
-              {t("ledger.status_pending_verification", "Pending Verify")}
+              {t("ledger.status_pending_verification", "Pending Verification")}
             </Text>
           </View>
         );
@@ -130,7 +130,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
           <View className="flex-row items-center gap-1 rounded-full bg-purple-500/15 border border-purple-500/30 px-2 py-0.5">
             <Ionicons name="shield-checkmark" size={11} color="#a855f7" />
             <Text className="text-[11px] font-medium text-purple-600 dark:text-purple-400">
-              {t("ledger.status_pending_verification", "Pending Verify")}
+              {t("ledger.status_pending_verification", "Pending Verification")}
             </Text>
           </View>
         );
@@ -161,7 +161,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
           <View className="flex-row items-center gap-2">
             <Ionicons name="list-circle" size={20} color="#3b82f6" />
             <Text className="text-sm font-semibold text-foreground">
-              {t("ledger.title", "Task Ledger")}
+              {t("ledger.title", "Task State Ledger")}
             </Text>
             {/* Summary counters */}
             <View className="flex-row items-center gap-1.5 ml-1">
@@ -175,7 +175,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
               {summary && summary.todo_total > 0 && (
                 <View className="rounded bg-secondary px-1.5 py-0.5 border border-border">
                   <Text className="text-[10px] font-medium text-muted-foreground">
-                    TODO {summary.todo_completed}/{summary.todo_total}
+                    {t("status.todo", "Todo")} {summary.todo_completed}/{summary.todo_total}
                   </Text>
                 </View>
               )}
@@ -247,7 +247,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
               <View className="gap-2">
                 <View className="flex-row items-center justify-between">
                   <Text className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                    {t("ledger.acs", "Acceptance Criteria")} ({acs.length})
+                    {t("ledger.ac_section", "Acceptance Criteria")} ({acs.length})
                   </Text>
                 </View>
 
@@ -282,7 +282,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
                       {ac.status === "rejected" && ac.rejection_reason && (
                         <View className="rounded bg-rose-500/15 border border-rose-500/25 p-2">
                           <Text className="text-[11px] text-rose-600 dark:text-rose-400">
-                            驳回原因: {ac.rejection_reason}
+                            {t("ledger.reject_action", "Reject")}: {ac.rejection_reason}
                           </Text>
                         </View>
                       )}
@@ -292,7 +292,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
                         <View className="flex-row items-center gap-1 pl-0.5 pt-0.5">
                           <Ionicons name="document-text-outline" size={11} color="#888888" />
                           <Text className="text-[10px] text-muted-foreground">
-                            {ac.evidence.length} 项有效验证证据
+                            {ac.evidence.length} {t("ledger.evidence", "Evidence")}
                           </Text>
                         </View>
                       )}
@@ -307,7 +307,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
               <View className="gap-2">
                 <View className="flex-row items-center justify-between">
                   <Text className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                    {t("ledger.todos", "Dynamic TODOs")} ({todos.length})
+                    {t("ledger.todo_section", "Dynamic Execution TODOs")} ({todos.length})
                   </Text>
                 </View>
 
@@ -354,7 +354,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
                         <View className="flex-row items-center gap-1 pt-0.5">
                           <Ionicons name="return-down-forward" size={11} color="#3b82f6" />
                           <Text className="text-[11px] text-blue-600 dark:text-blue-400 flex-1">
-                            下一步: {todo.next_step}
+                            {t("ledger.next_step", "Next Step")}: {todo.next_step}
                           </Text>
                         </View>
                       ) : null}
@@ -364,7 +364,7 @@ export function IssueTaskLedger({ issueId }: IssueTaskLedgerProps) {
                         <View className="flex-row items-center gap-1 pt-0.5">
                           <Ionicons name="close-circle" size={11} color="#f43f5e" />
                           <Text className="text-[11px] text-rose-600 dark:text-rose-400 flex-1">
-                            阻塞: {todo.blocked_reason}
+                            {t("ledger.blocked_reason", "Blocked Reason")}: {todo.blocked_reason}
                           </Text>
                         </View>
                       ) : null}

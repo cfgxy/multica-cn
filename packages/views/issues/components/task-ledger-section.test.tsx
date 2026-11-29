@@ -132,6 +132,7 @@ const mutateSpies = vi.hoisted(() => ({
   verify: vi.fn(),
   reject: vi.fn(),
   reopen: vi.fn(),
+  reopenAC: vi.fn(),
 }));
 
 vi.mock("@multica/core/issues", () => ({
@@ -143,6 +144,7 @@ vi.mock("@multica/core/issues", () => ({
   useCreateAC: () => ({ mutate: vi.fn(), isPending: false }),
   useVerifyAC: () => ({ mutate: mutateSpies.verify, isPending: false }),
   useRejectAC: () => ({ mutate: mutateSpies.reject, isPending: false }),
+  useReopenAC: () => ({ mutate: mutateSpies.reopenAC, isPending: false }),
   useDeleteAC: () => ({ mutate: vi.fn(), isPending: false }),
   useCreateTodo: () => ({ mutate: vi.fn(), isPending: false }),
   useUpdateTodo: () => ({ mutate: vi.fn(), isPending: false }),
@@ -235,8 +237,24 @@ describe("TaskLedgerSection", () => {
 
     const reopenBtns = screen.getAllByText(/Reopen/i);
     expect(reopenBtns.length).toBeGreaterThan(0);
-    fireEvent.click(reopenBtns[0]!);
+    // In DOM order, the second Reopen button is for completed TODO (todo-1)
+    fireEvent.click(reopenBtns[1]!);
 
     expect(mutateSpies.reopen).toHaveBeenCalledWith({ todoId: "todo-1" });
+  });
+
+  it("allows reopening rejected AC", async () => {
+    render(
+      <Wrapper>
+        <TaskLedgerSection issueId="issue-1" />
+      </Wrapper>,
+    );
+
+    // In DOM order, the first Reopen button is for rejected AC (ac-3)
+    const reopenBtns = screen.getAllByText(/Reopen/i);
+    expect(reopenBtns.length).toBeGreaterThan(0);
+
+    fireEvent.click(reopenBtns[0]!);
+    expect(mutateSpies.reopenAC).toHaveBeenCalledWith("ac-3");
   });
 });

@@ -1219,6 +1219,14 @@ export function useRejectAC(issueId: string) {
   });
 }
 
+export function useReopenAC(issueId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (acId: string) => api.reopenIssueAC(issueId, acId),
+    onSuccess: () => invalidateIssueLedger(qc, issueId),
+  });
+}
+
 export function useDeleteAC(issueId: string) {
   const qc = useQueryClient();
   return useMutation({

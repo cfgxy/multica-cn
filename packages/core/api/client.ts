@@ -8339,6 +8339,12 @@ export class ApiClient {
     });
   }
 
+  async reopenIssueAC(issueId: string, acId: string): Promise<IssueAcceptanceCriteria> {
+    return this.fetch(`/api/issues/${encodeURIComponent(issueId)}/ac/${encodeURIComponent(acId)}/reopen`, {
+      method: "POST",
+    });
+  }
+
   async deleteIssueAC(issueId: string, acId: string): Promise<{ status: string }> {
     return this.fetch(`/api/issues/${encodeURIComponent(issueId)}/ac/${encodeURIComponent(acId)}`, {
       method: "DELETE",

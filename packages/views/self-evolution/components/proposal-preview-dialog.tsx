@@ -57,7 +57,7 @@ export function ProposalPreviewDialog({
   const [confirmed, setConfirmed] = useState(false);
   // Per-proposal landing target; an absent entry means the default library
   // target, so only explicit static choices need persisting state.
-  const [targetOverrides, setTargetOverrides] = useState<Record<string, "static_prompt">>({});
+  const [targetOverrides, setTargetOverrides] = useState<Record<string, "clause_library" | "static_prompt">>({});
 
   const key = useMemo(() => ids.join(","), [ids]);
   const targetKey = useMemo(
@@ -149,7 +149,7 @@ export function ProposalPreviewDialog({
                     <Label className="text-caption">
                       {t(($) => $.legislation.enactmentTargetLabel)}
                     </Label>
-                    <Select
+                    <Select<"clause_library" | "static_prompt">
                       items={[
                         { value: "clause_library", label: t(($) => $.legislation.enactmentTargetOptions.clause_library) },
                         { value: "static_prompt", label: t(($) => $.legislation.enactmentTargetOptions.static_prompt) },
@@ -159,7 +159,7 @@ export function ProposalPreviewDialog({
                         setTargetOverrides((prev) => {
                           const next = { ...prev };
                           if (v === "clause_library") delete next[p.proposal.id];
-                          else next[p.proposal.id] = v as "static_prompt";
+                          else if (v === "static_prompt") next[p.proposal.id] = v;
                           return next;
                         });
                       }}
