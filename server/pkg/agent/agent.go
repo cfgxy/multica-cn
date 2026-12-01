@@ -507,7 +507,6 @@ var resumeRejectionUndetectable = map[string]bool{
 	"deveco":      true,
 	"opencode":    true,
 	"codearts":    true,
-	"orca":        true,
 }
 
 // ResumeRejectionUndetectable reports whether agentType is a backend that
