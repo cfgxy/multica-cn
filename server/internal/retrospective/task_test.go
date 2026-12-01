@@ -350,6 +350,105 @@ func TestCorrectionBreadcrumbsAreIDsOnly(t *testing.T) {
 	}
 }
 
+// TestProcessTaskTerminalCreatesAndUpdatesSkill tests the self-evolution flow:
+// retrospective extracts operational experience -> creates managed skill ->
+// saves version -> subsequent revision updates skill and version.
+func TestProcessTaskTerminalCreatesAndUpdatesSkill(t *testing.T) {
+	wsID, _ := retroFixture(t)
+	issueA := retroIssue(t, wsID, "CI环境搭建与测试经验", "总结了自动化测试的规范流程")
+	runner, calls := newTestRunner(t)
+	taskID1 := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	taskID2 := "f47ac10b-58cc-4372-a567-0e02b2c3d47a"
+	runner.Enqueue = func(ctx context.Context, params EnqueueParams) (string, error) {
+		*calls = append(*calls, recordedEnqueue{params: params})
+		if len(*calls) == 1 {
+			return taskID1, nil
+		}
+		return taskID2, nil
+	}
+
+	if _, err := runner.RunWorkspace(context.Background(), wsID, "manual"); err != nil {
+		t.Fatalf("RunWorkspace: %v", err)
+	}
+
+	report1 := fmt.Sprintf(`{"analyzed_issue_ids":[%q],"drafts":[{"issue_id":%q,"carrier_scope":"skill","target_section":"","change_kind":"add_clause","clause_name":"ci-test-ops","clause_text":"# CI Test Ops\n\nAutomate tests","problem":"CI流程不规范","expected_effect":"自动规范化","expected_gain":"节约验证时间","value_score":4,"gate_answers":{"layer":"skill=ci","retention":"长期","cost":"低","conflict":"无","dedup":"新技能"},"evidence_ref":"CI经验总结","evidence_note":"首创流程"}]}`,
+		issueA, issueA)
+
+	task1 := db.AgentTaskQueue{
+		ID:      util.MustParseUUID(taskID1),
+		Context: (*calls)[0].params.Context,
+	}
+	out1, err := runner.ProcessTaskTerminal(context.Background(), task1, report1, "")
+	if err != nil {
+		t.Fatalf("ProcessTaskTerminal create skill: %v", err)
+	}
+	if out1.ProposalsCreated != 1 {
+		t.Fatalf("expected 1 proposal created, got %+v", out1)
+	}
+
+	// Verify skill created in database
+	var skillID, content, desc string
+	err = testPool.QueryRow(context.Background(), `SELECT id, content, description FROM skill WHERE workspace_id = $1 AND name = 'ci-test-ops'`, wsID).Scan(&skillID, &content, &desc)
+	if err != nil {
+		t.Fatalf("skill not found in DB: %v", err)
+	}
+	if content != "# CI Test Ops\n\nAutomate tests" {
+		t.Fatalf("skill content = %q, want # CI Test Ops...", content)
+	}
+
+	// Verify skill_version v1
+	var svCount int
+	var svSource string
+	err = testPool.QueryRow(context.Background(), `SELECT count(*), source FROM skill_version WHERE skill_id = $1 GROUP BY source`, skillID).Scan(&svCount, &svSource)
+	if err != nil || svCount != 1 || svSource != "create" {
+		t.Fatalf("skill_version: count=%d, source=%s, err=%v", svCount, svSource, err)
+	}
+
+	// Verify prompt_version v1
+	var pvCount int
+	err = testPool.QueryRow(context.Background(), `SELECT count(*) FROM prompt_version WHERE scope = 'skill' AND scope_id = $1`, skillID).Scan(&pvCount)
+	if err != nil || pvCount != 1 {
+		t.Fatalf("prompt_version: count=%d, err=%v", pvCount, err)
+	}
+
+	// Second run: revise the existing skill
+	issueB := retroIssue(t, wsID, "CI环境优化", "增加覆盖率")
+	if _, err := runner.RunWorkspace(context.Background(), wsID, "manual"); err != nil {
+		t.Fatalf("RunWorkspace 2: %v", err)
+	}
+	report2 := fmt.Sprintf(`{"analyzed_issue_ids":[%q],"drafts":[{"issue_id":%q,"carrier_scope":"skill","target_section":"","change_kind":"revise_clause","clause_name":"ci-test-ops","clause_text":"# CI Test Ops v2\n\nAutomate tests with coverage","problem":"覆盖率缺失","expected_effect":"增加覆盖率","expected_gain":"提升质量","value_score":5,"gate_answers":{"layer":"skill=ci","retention":"长期","cost":"低","conflict":"无","dedup":"修订"},"evidence_ref":"CI覆盖率经验","evidence_note":"增加断言覆盖"}]}`,
+		issueB, issueB)
+	task2 := db.AgentTaskQueue{
+		ID:      util.MustParseUUID(taskID2),
+		Context: (*calls)[1].params.Context,
+	}
+	out2, err := runner.ProcessTaskTerminal(context.Background(), task2, report2, "")
+	if err != nil {
+		t.Fatalf("ProcessTaskTerminal revise skill: %v", err)
+	}
+	if out2.ProposalsCreated != 1 {
+		t.Fatalf("expected 1 proposal created on revision, got %+v", out2)
+	}
+
+	// Verify skill updated
+	err = testPool.QueryRow(context.Background(), `SELECT content FROM skill WHERE id = $1`, skillID).Scan(&content)
+	if err != nil || content != "# CI Test Ops v2\n\nAutomate tests with coverage" {
+		t.Fatalf("revised content = %q, err=%v", content, err)
+	}
+
+	// Verify skill_version has 2 versions now
+	err = testPool.QueryRow(context.Background(), `SELECT count(*) FROM skill_version WHERE skill_id = $1`, skillID).Scan(&svCount)
+	if err != nil || svCount != 2 {
+		t.Fatalf("skill_version count after revise = %d, want 2", svCount)
+	}
+
+	// Verify prompt_version has 2 versions now
+	err = testPool.QueryRow(context.Background(), `SELECT count(*) FROM prompt_version WHERE scope = 'skill' AND scope_id = $1`, skillID).Scan(&pvCount)
+	if err != nil || pvCount != 2 {
+		t.Fatalf("prompt_version count after revise = %d, want 2", pvCount)
+	}
+}
+
 // --- helpers -------------------------------------------------------------
 
 // typoVariant flips the id's last hex character to a different digit — the

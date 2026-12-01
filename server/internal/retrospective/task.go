@@ -12,6 +12,8 @@ package retrospective
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,9 +182,9 @@ func PromptFromContext(raw []byte) (string, bool) {
 			}
 		}
 		b.WriteString("Carrier targeting rules:\n")
-		b.WriteString("- carrier_scope must be exactly \"workspace\" or \"project\", and only for carriers listed above; omitting carrier_scope defaults to the workspace carrier. Squad and agent carriers, and every off-platform target (handbooks, skills, external docs), do not accept drafts this iteration — when an improvement belongs there, skip it: keep the issue under analyzed_issue_ids and propose nothing for it.\n")
-		b.WriteString("- target_section must be copied VERBATIM from the chosen carrier's section list (exact characters, no paraphrase, no invented section); use the empty string to append the clause at the carrier's document tail instead.\n")
-		b.WriteString("- gate_answers.layer must agree with carrier_scope (层次归属): a workspace-carrier draft claims the workspace layer (workspace=…), a project-carrier draft claims the project layer (proj=…). An inconsistent pair is a defect.\n")
+		b.WriteString("- carrier_scope can be \"workspace\", \"project\", or \"skill\" (for reusable operational workflows, procedural skills, or domain expertise). Omitting carrier_scope defaults to the workspace carrier. For \"skill\", target an existing skill listed above (to revise/update it) or a new skill (with change_kind \"add_clause\", where clause_name is the skill name, and clause_text is the skill content). Squad and agent carriers, and external handbooks, do not accept drafts.\n")
+		b.WriteString("- target_section must be copied VERBATIM from the chosen carrier's section list (exact characters, no paraphrase, no invented section); use the empty string to append the clause at the carrier's document tail instead (or for new skills).\n")
+		b.WriteString("- gate_answers.layer must agree with carrier_scope (层次归属): a workspace-carrier draft claims the workspace layer (workspace=…), a project-carrier draft claims the project layer (proj=…), and a skill draft claims the skill layer (skill=…). An inconsistent pair is a defect.\n")
 		b.WriteString("- The project carrier of an issue is that issue's project_id above; an issue without a project_id only supports the workspace carrier.\n")
 	}
 	// RUYI-858: both static and structured inventories are explicit targets.
@@ -622,6 +624,8 @@ func draftCarrier(d extractedDraft, workspaceID string, issueProjects map[string
 			return "project", pid, true
 		}
 		return "", "", false
+	case "skill":
+		return "skill", d.ClauseName, true
 	default:
 		return "", "", false
 	}
@@ -665,7 +669,152 @@ func (r *Runner) upsertDraft(ctx context.Context, workspaceID, runID, issueID st
 		"at": r.now().UTC().Format("2006-01-02T15:04:05Z07:00"),
 	}})
 
-	return r.withTx(ctx, func(q *db.Queries) error {
+	return r.withTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if scope == "skill" {
+			var creatorID pgtype.UUID
+			var ownerUserID pgtype.UUID
+			_ = tx.QueryRow(ctx, `SELECT user_id FROM member WHERE workspace_id = $1 AND role = 'owner' LIMIT 1`, util.MustParseUUID(workspaceID)).Scan(&ownerUserID)
+			if ownerUserID.Valid {
+				creatorID = ownerUserID
+			}
+
+			existingSkill, err := q.GetSkillByWorkspaceAndName(ctx, db.GetSkillByWorkspaceAndNameParams{
+				WorkspaceID: util.MustParseUUID(workspaceID),
+				Name:        d.ClauseName,
+			})
+			var targetSkillID pgtype.UUID
+			var targetVersion int32
+			if err == nil {
+				// Lock skill row to prevent race conditions and serialize versioning
+				if _, lockErr := q.LockSkillForPromptVersion(ctx, db.LockSkillForPromptVersionParams{
+					ID:          existingSkill.ID,
+					WorkspaceID: util.MustParseUUID(workspaceID),
+				}); lockErr != nil {
+					return fmt.Errorf("failed to lock skill for retrospective update: %w", lockErr)
+				}
+
+				// Skill exists: revise/update it
+				if d.ChangeKind == "add_clause" {
+					stats.DuplicatesSkipped++
+					if watermark {
+						return q.InsertRetrospectiveWatermark(ctx, db.InsertRetrospectiveWatermarkParams{
+							WorkspaceID: util.MustParseUUID(workspaceID), IssueID: util.MustParseUUID(issueID), LastRunID: util.MustParseUUID(runID),
+						})
+					}
+					return nil
+				}
+				updatedSkill, err := q.UpdateSkill(ctx, db.UpdateSkillParams{
+					ID:      existingSkill.ID,
+					Content: pgtype.Text{String: sanitizeNullBytes(d.ClauseText), Valid: true},
+				})
+				if err != nil {
+					return fmt.Errorf("failed to update skill from retrospective: %w", err)
+				}
+				targetSkillID = updatedSkill.ID
+
+				var files []byte
+				if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_object('path', path, 'content', content)
+					ORDER BY path), '[]'::jsonb) FROM skill_file WHERE skill_id = $1`, targetSkillID).Scan(&files); err != nil {
+					return fmt.Errorf("failed to query skill files: %w", err)
+				}
+				err = tx.QueryRow(ctx, `INSERT INTO skill_version
+					(workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id)
+					SELECT $1, $2, COALESCE(MAX(version), 0) + 1, $3, $4, $5, $6, $7, 'revision', $8
+					FROM skill_version WHERE skill_id = $2
+					RETURNING version`,
+					updatedSkill.WorkspaceID, targetSkillID, updatedSkill.Name, updatedSkill.Description,
+					updatedSkill.Content, updatedSkill.Config, files, updatedSkill.CreatedBy).Scan(&targetVersion)
+				if err != nil {
+					return fmt.Errorf("failed to append skill_version: %w", err)
+				}
+
+				var hasPromptGov bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, targetSkillID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+					nextPV, err := q.NextPromptVersion(ctx, db.NextPromptVersionParams{Scope: "skill", ScopeID: targetSkillID})
+					if err == nil {
+						if _, err := q.CreatePromptVersion(ctx, db.CreatePromptVersionParams{
+							WorkspaceID:   updatedSkill.WorkspaceID,
+							Scope:         "skill",
+							ScopeID:       targetSkillID,
+							Version:       nextPV,
+							Content:       updatedSkill.Content,
+							ContentSha256: sha256Hex(updatedSkill.Content),
+							Source:        "edit",
+							ChangeNote:    "复盘经验更新技能",
+							AuthorUserID:  updatedSkill.CreatedBy,
+							GateResult:    []byte("[]"),
+						}); err != nil {
+							return fmt.Errorf("failed to create prompt_version: %w", err)
+						}
+					}
+				} else {
+					_ = q.InsertPromptVersionBaselineIfAbsent(ctx, db.InsertPromptVersionBaselineIfAbsentParams{
+						WorkspaceID:   updatedSkill.WorkspaceID,
+						Scope:         "skill",
+						ScopeID:       targetSkillID,
+						Content:       updatedSkill.Content,
+						ContentSha256: sha256Hex(updatedSkill.Content),
+						ChangeNote:    "v1 基线：复盘更新时补齐基线",
+					})
+				}
+			} else if errors.Is(err, pgx.ErrNoRows) {
+				// Skill does not exist: create it
+				if d.ChangeKind == "revise_clause" || d.ChangeKind == "remove_clause" {
+					stats.DuplicatesSkipped++
+					if watermark {
+						return q.InsertRetrospectiveWatermark(ctx, db.InsertRetrospectiveWatermarkParams{
+							WorkspaceID: util.MustParseUUID(workspaceID), IssueID: util.MustParseUUID(issueID), LastRunID: util.MustParseUUID(runID),
+						})
+					}
+					return nil
+				}
+				desc := truncateRunes(d.Problem, 200)
+				if strings.TrimSpace(desc) == "" {
+					desc = truncateRunes(d.ExpectedEffect, 200)
+				}
+				newSkill, err := q.CreateSkill(ctx, db.CreateSkillParams{
+					WorkspaceID: util.MustParseUUID(workspaceID),
+					Name:        sanitizeNullBytes(d.ClauseName),
+					Description: sanitizeNullBytes(desc),
+					Content:     sanitizeNullBytes(d.ClauseText),
+					Config:      []byte("{}"),
+					CreatedBy:   creatorID,
+				})
+				if err != nil {
+					return fmt.Errorf("failed to create skill from retrospective: %w", err)
+				}
+				targetSkillID = newSkill.ID
+				targetVersion = 1
+
+				_, err = tx.Exec(ctx, `INSERT INTO skill_version
+					(workspace_id, skill_id, version, name, description, content, config, files, source, author_user_id)
+					VALUES ($1, $2, 1, $3, $4, $5, '{}'::jsonb, '[]'::jsonb, 'create', $6)`,
+					newSkill.WorkspaceID, newSkill.ID, newSkill.Name, newSkill.Description, newSkill.Content, newSkill.CreatedBy)
+				if err != nil {
+					return fmt.Errorf("failed to seed skill_version v1: %w", err)
+				}
+
+				_ = q.InsertPromptVersionBaselineIfAbsent(ctx, db.InsertPromptVersionBaselineIfAbsentParams{
+					WorkspaceID:   newSkill.WorkspaceID,
+					Scope:         "skill",
+					ScopeID:       newSkill.ID,
+					Content:       newSkill.Content,
+					ContentSha256: sha256Hex(newSkill.Content),
+					ChangeNote:    "v1 基线：复盘经验生成新技能",
+				})
+			} else {
+				return err
+			}
+
+			stats.ProposalsCreated++
+			if watermark {
+				return q.InsertRetrospectiveWatermark(ctx, db.InsertRetrospectiveWatermarkParams{
+					WorkspaceID: util.MustParseUUID(workspaceID), IssueID: util.MustParseUUID(issueID), LastRunID: util.MustParseUUID(runID),
+				})
+			}
+			return nil
+		}
+
 		if scope == "project" {
 			_, err := q.LockProjectForChatSessionCreate(ctx, db.LockProjectForChatSessionCreateParams{
 				ID:          util.MustParseUUID(scopeID),
@@ -861,4 +1010,13 @@ func draftIssueIDs(drafts []extractedDraft) []string {
 		out = append(out, d.IssueID)
 	}
 	return out
+}
+
+func sanitizeNullBytes(s string) string {
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }

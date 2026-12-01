@@ -238,6 +238,27 @@ func (h *Handler) overwriteSkillWithFiles(ctx context.Context, input skillOverwr
 		return SkillWithFilesResponse{}, err
 	}
 
+	var hasPromptGov bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_version WHERE scope = 'skill' AND scope_id = $1)`, skill.ID).Scan(&hasPromptGov); err == nil && hasPromptGov {
+		nextPV, err := qtx.NextPromptVersion(ctx, db.NextPromptVersionParams{Scope: "skill", ScopeID: skill.ID})
+		if err == nil {
+			_, _ = qtx.CreatePromptVersion(ctx, db.CreatePromptVersionParams{
+				WorkspaceID:   skill.WorkspaceID,
+				Scope:         "skill",
+				ScopeID:       skill.ID,
+				Version:       nextPV,
+				Content:       skill.Content,
+				ContentSha256: sha256Hex(skill.Content),
+				Source:        "edit",
+				ChangeNote:    "覆盖导入技能",
+				AuthorUserID:  parseUUID(input.UserID),
+				GateResult:    []byte("[]"),
+			})
+		}
+	} else {
+		_ = seedPromptVersionV1(ctx, qtx, promptVersionScopeSkill, skill.WorkspaceID, skill.ID, skill.Content)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return SkillWithFilesResponse{}, err
 	}

@@ -718,8 +718,20 @@ func (h *Handler) commitPromptGovernanceVersion(w http.ResponseWriter, r *http.R
 
 	if scope == promptVersionScopeSkill && pw.source == "revert" && pw.sourceVer != nil {
 		var filesJSON []byte
-		err := tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND (version = $2 OR content = $3) ORDER BY (version = $2) DESC, version DESC LIMIT 1`,
+		// 1. Exact match on both version number and content (highest fidelity: synchronized versions)
+		err := tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND version = $2 AND content = $3`,
 			scopeID, *pw.sourceVer, pw.content).Scan(&filesJSON)
+		if err != nil {
+			// 2. Content match (closest version) when version numbering diverged historically
+			err = tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND content = $2
+				ORDER BY ABS(version - $3) ASC, version DESC LIMIT 1`,
+				scopeID, pw.content, *pw.sourceVer).Scan(&filesJSON)
+		}
+		if err != nil {
+			// 3. Fallback to version number match
+			err = tx.QueryRow(ctx, `SELECT files FROM skill_version WHERE skill_id = $1 AND version = $2`,
+				scopeID, *pw.sourceVer).Scan(&filesJSON)
+		}
 		if err == nil {
 			var files []SkillVersionFile
 			if err := json.Unmarshal(filesJSON, &files); err == nil {
