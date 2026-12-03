@@ -1,0 +1,175 @@
+name: Mobile iOS Unsigned Build
+
+# Produces an UNSIGNED .ipa from the current commit on a GitHub-hosted macOS
+# runner, with no Apple Developer credentials and no EAS/Expo secrets.
+#
+# Why unsigned: the signed channel (mobile-ios-release.yml) hands the build to
+# EAS, which needs EXPO_TOKEN + EXPO_PROJECT_ID repository secrets and an Apple
+# Developer Program distribution certificate/provisioning profile stored in the
+# EAS project. Without those the job fails closed at its preflight. This
+# workflow is the credential-free fallback: it compiles the app with code
+# signing disabled, which needs nothing but Xcode, and packages the result as a
+# Payload/ .ipa.
+#
+# An unsigned IPA is NOT directly installable. Re-sign it on the target Mac or
+# with a sideloading tool using your own Apple ID:
+#   - Sideloadly / AltStore / Apple Configurator  → sign with a personal team
+#   - Xcode: open the .app from the Payload/ folder, set a team, then
+#     Product ▸ Archive, or `codesign` + `xcrun altool`/Transporter for App Store
+#
+# Nothing here reads or writes repository secrets, so it is safe to run on
+# every commit or on demand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_env:
+        description: "APP_ENV to bake (production | staging)"
+        required: true
+        default: production
+        type: choice
+        options:
+          - production
+          - staging
+  push:
+    tags:
+      - "mobile-ios-unsigned-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-ios-unsigned-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # macOS runners ship Xcode + CocoaPods. RN 0.83 / Expo SDK 55 need a recent
+    # Xcode, which macos-latest provides; the version is printed below so a
+    # toolchain regression is diagnosable straight from the log.
+    runs-on: macos-latest
+    env:
+      APP_ENV: ${{ inputs.app_env || 'production' }}
+      # Same escape hatch as the Android build: expo export's split-chunks path
+      # breaks the mermaid DOM component's asset manifest ("Asset not found:
+      # __common-*.js"), and this app has exactly one DOM component.
+      EXPO_NO_BUNDLE_SPLITTING: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          pod --version
+          sw_vers
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # Mobile-only install: the desktop package's electron postinstall
+      # downloads a ~100MB runtime this job never uses.
+      - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: pnpm install --frozen-lockfile --filter "@multica/mobile..."
+
+      - name: Prebuild iOS project (${{ env.APP_ENV }})
+        working-directory: apps/mobile
+        run: |
+          set -euo pipefail
+          pnpm exec dotenv -e .env.${APP_ENV} -- \
+            cross-env APP_ENV=${APP_ENV} expo prebuild -p ios --no-install
+          ls -1 ios
+
+      - name: Install CocoaPods dependencies
+        working-directory: apps/mobile/ios
+        run: pod install --repo-update
+
+      - name: Build unsigned .app
+        working-directory: apps/mobile/ios
+        run: |
+          set -euo pipefail
+          workspace="$(ls -d *.xcworkspace | head -n 1)"
+          echo "workspace: $workspace"
+          xcodebuild -list -workspace "$workspace"
+
+          # Prefer a scheme that matches the workspace name (expo names both
+          # after the app); fall back to the first scheme listed.
+          scheme="$(basename "$workspace" .xcworkspace)"
+          if ! xcodebuild -list -workspace "$workspace" -json \
+              | python3 -c "import json,sys; sys.exit(0 if '$scheme' in json.load(sys.stdin)['workspace']['schemes'] else 1)"; then
+            scheme="$(xcodebuild -list -workspace "$workspace" -json \
+              | python3 -c "import json,sys; print(json.load(sys.stdin)['workspace']['schemes'][0])")"
+          fi
+          echo "scheme: $scheme"
+
+          xcodebuild build \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            | tee xcodebuild.log | tail -n 40
+
+      - name: Package unsigned .ipa
+        run: |
+          set -euo pipefail
+          app="$(find apps/mobile/ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [[ -z "$app" ]]; then
+            echo "::error::no .app produced under Release-iphoneos"
+            exit 1
+          fi
+          echo "app: $app"
+          version="$(sed -n 's/^ *version:.*"\([^"]*\)",*$/\1/p' apps/mobile/app.config.ts | head -n 1)"
+          [ -n "$version" ] || version="0.0.0"
+          out="multica-mobile-${version}-unsigned.ipa"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qry "$out" Payload
+          rm -rf Payload
+          test -s "$out"
+          sha256sum "$out" > "$out.sha256"
+          ls -lh "$out"
+          echo "IPA_NAME=$out" >> "$GITHUB_ENV"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: multica-mobile-unsigned-ipa
+          path: |
+            ${{ env.IPA_NAME }}
+            ${{ env.IPA_NAME }}.sha256
+          if-no-files-found: error
+
+      # A release makes the IPA web-downloadable without a GitHub sign-in and
+      # survives the 90-day artifact retention.
+      - name: Publish unsigned IPA Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="mobile-ios-unsigned-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create "$tag" "$IPA_NAME" "$IPA_NAME.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Multica iOS (unsigned) $tag" \
+            --notes "Unsigned IPA built from commit $GITHUB_SHA on $(sw_vers -productVersion) / $(xcodebuild -version | head -1).
+
+          **This build is not signed.** Install it by re-signing with your own Apple ID — Sideloadly, AltStore, Apple Configurator, or Xcode with a development team set." \
+            --prerelease \
+            --latest=false
