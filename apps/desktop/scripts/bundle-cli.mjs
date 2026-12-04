@@ -106,9 +106,24 @@ async function exists(p) {
 }
 
 if (hasGo()) {
-  const version =
-    git("describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty") ||
-    "dev";
+  // `--always` degrades describe to a bare commit SHA when the checkout has
+  // no vX.Y.Z tag (a fork that never cut a formal release). The daemon's
+  // minimum-CLI-version gate parses semver out of this string and treats an
+  // unparsable one as "no CLI version reported", which silently blocks
+  // agent-created issues. Fall back to the packaging version the caller
+  // injects so a tagless build still advertises a real version.
+  const describe = git(
+    "describe",
+    "--tags",
+    "--match",
+    "v[0-9]*",
+    "--always",
+    "--dirty",
+  );
+  const injectedVersion = (process.env.DESKTOP_PACKAGE_VERSION || "").trim();
+  const version = /^v?\d+\.\d+\.\d+/.test(describe)
+    ? describe
+    : injectedVersion || describe || "dev";
   const commit = git("rev-parse", "--short", "HEAD") || "unknown";
   const date = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   const ldflags = `-X main.version=${version} -X main.commit=${commit} -X main.date=${date}`;
