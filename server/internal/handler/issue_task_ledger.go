@@ -924,7 +924,7 @@ func (h *Handler) UpdateIssueAC(w http.ResponseWriter, r *http.Request) {
 	if evidenceCleared {
 		resetReasons = append(resetReasons, "acceptance criterion evidence was cleared")
 	}
-	if len(resetReasons) > 0 && existing.Status != ACStatusUncompleted {
+	if len(resetReasons) > 0 && status != ACStatusUncompleted {
 		status = ACStatusUncompleted
 		verifiedAt = pgtype.Timestamptz{Valid: false}
 		verifiedByType = pgtype.Text{Valid: false}
@@ -963,11 +963,11 @@ func (h *Handler) UpdateIssueAC(w http.ResponseWriter, r *http.Request) {
 	// Audit trail
 	action := "updated"
 	auditNote := rejectionReason
+	if len(resetReasons) > 0 {
+		auditNote = "reset to uncompleted because " + strings.Join(resetReasons, " and ")
+	}
 	if status != fromStatus {
 		action = "status_changed"
-		if len(resetReasons) > 0 {
-			auditNote = "reset to uncompleted because " + strings.Join(resetReasons, " and ")
-		}
 	}
 	if err := h.recordTaskStateAudit(r.Context(), db.CreateTaskStateAuditParams{
 		ID:          uuidToPG(uuid.New()),
@@ -1336,6 +1336,11 @@ func (h *Handler) DeleteIssueAC(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := h.Queries.DeleteIssueAC(r.Context(), acID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete acceptance criterion")
+		return
+	}
+
 	if err := h.recordTaskStateAudit(r.Context(), db.CreateTaskStateAuditParams{
 		ID:          uuidToPG(uuid.New()),
 		WorkspaceID: issue.WorkspaceID,
@@ -1351,11 +1356,6 @@ func (h *Handler) DeleteIssueAC(w http.ResponseWriter, r *http.Request) {
 		Note:        fmt.Sprintf("deleted AC %s: %s", existing.Key, existing.Title),
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record task state audit: "+err.Error())
-		return
-	}
-
-	if err := h.Queries.DeleteIssueAC(r.Context(), acID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to delete acceptance criterion")
 		return
 	}
 
@@ -1866,6 +1866,11 @@ func (h *Handler) DeleteIssueTodo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := h.Queries.DeleteIssueTodo(r.Context(), todoID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete todo")
+		return
+	}
+
 	if err := h.recordTaskStateAudit(r.Context(), db.CreateTaskStateAuditParams{
 		ID:          uuidToPG(uuid.New()),
 		WorkspaceID: issue.WorkspaceID,
@@ -1881,11 +1886,6 @@ func (h *Handler) DeleteIssueTodo(w http.ResponseWriter, r *http.Request) {
 		Note:        fmt.Sprintf("deleted TODO: %s", existing.Title),
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record task state audit: "+err.Error())
-		return
-	}
-
-	if err := h.Queries.DeleteIssueTodo(r.Context(), todoID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to delete todo")
 		return
 	}
 

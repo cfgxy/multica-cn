@@ -633,6 +633,15 @@ func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
 		t.Fatalf("decode source ledger before cross-issue requests: %v", err)
 	}
 
+	otherLedgerBefore := httptest.NewRecorder()
+	otherLedgerBeforeReq := newRequest("GET", "/api/issues/"+otherIssueID+"/ledger", nil)
+	otherLedgerBeforeReq = withURLParam(otherLedgerBeforeReq, "id", otherIssueID)
+	testHandler.GetIssueLedger(otherLedgerBefore, otherLedgerBeforeReq)
+	var otherBefore IssueLedgerResponse
+	if err := json.NewDecoder(otherLedgerBefore.Body).Decode(&otherBefore); err != nil {
+		t.Fatalf("decode other ledger before cross-issue requests: %v", err)
+	}
+
 	for name, handler := range map[string]func(http.ResponseWriter, *http.Request){
 		"verify": testHandler.VerifyIssueAC,
 		"reject": testHandler.RejectIssueAC,
@@ -662,6 +671,18 @@ func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
 		t.Fatalf("cross-issue requests mutated source ledger: before=%d after=%d status=%s", len(before.Audit), len(after.Audit), after.ACs[0].Status)
 	}
 
+	otherLedgerAfter := httptest.NewRecorder()
+	otherLedgerAfterReq := newRequest("GET", "/api/issues/"+otherIssueID+"/ledger", nil)
+	otherLedgerAfterReq = withURLParam(otherLedgerAfterReq, "id", otherIssueID)
+	testHandler.GetIssueLedger(otherLedgerAfter, otherLedgerAfterReq)
+	var otherAfter IssueLedgerResponse
+	if err := json.NewDecoder(otherLedgerAfter.Body).Decode(&otherAfter); err != nil {
+		t.Fatalf("decode other ledger after cross-issue requests: %v", err)
+	}
+	if len(otherAfter.Audit) != len(otherBefore.Audit) {
+		t.Fatalf("cross-issue requests wrote other issue audit: before=%d after=%d", len(otherBefore.Audit), len(otherAfter.Audit))
+	}
+
 	update := httptest.NewRecorder()
 	updateReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{
 		"title":  "changed acceptance target",
@@ -674,7 +695,7 @@ func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
 	}
 	var titleReset IssueACResponse
 	_ = json.NewDecoder(update.Body).Decode(&titleReset)
-	if titleReset.Status != ACStatusUncompleted || titleReset.VerifiedAt != nil || titleReset.VerifiedByID != nil || titleReset.VerifiedByType != nil {
+	if titleReset.Status != ACStatusUncompleted || titleReset.VerifiedAt != nil || titleReset.VerifiedByID != nil || titleReset.VerifiedByType != nil || titleReset.RejectionReason != "" {
 		t.Fatalf("title change did not clear verification state: %+v", titleReset)
 	}
 
@@ -701,6 +722,27 @@ func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
 		t.Fatalf("cleared evidence did not reset verification state: %+v", evidenceReset)
 	}
 
+	combinedReset := httptest.NewRecorder()
+	combinedResetReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{
+		"title":  "new target while uncompleted",
+		"status": ACStatusPendingVerification,
+	})
+	combinedResetReq = withURLParams(combinedResetReq, "id", issueID, "acId", ac.ID)
+	testHandler.UpdateIssueAC(combinedReset, combinedResetReq)
+	var combinedResetResult IssueACResponse
+	_ = json.NewDecoder(combinedReset.Body).Decode(&combinedResetResult)
+	if combinedReset.Code != http.StatusOK || combinedResetResult.Status != ACStatusUncompleted || combinedResetResult.VerifiedAt != nil || combinedResetResult.RejectionReason != "" {
+		t.Fatalf("title change plus pending status bypassed reset: status=%d result=%+v", combinedReset.Code, combinedResetResult)
+	}
+
+	blankTitle := httptest.NewRecorder()
+	blankTitleReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{"title": "   "})
+	blankTitleReq = withURLParams(blankTitleReq, "id", issueID, "acId", ac.ID)
+	testHandler.UpdateIssueAC(blankTitle, blankTitleReq)
+	if blankTitle.Code != http.StatusBadRequest {
+		t.Fatalf("blank title status=%d want 400: %s", blankTitle.Code, blankTitle.Body.String())
+	}
+
 	ledgerReset := httptest.NewRecorder()
 	ledgerResetReq := newRequest("GET", "/api/issues/"+issueID+"/ledger", nil)
 	ledgerResetReq = withURLParam(ledgerResetReq, "id", issueID)
@@ -708,13 +750,17 @@ func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
 	var resetLedger IssueLedgerResponse
 	_ = json.NewDecoder(ledgerReset.Body).Decode(&resetLedger)
 	resetAudits := 0
+	combinedResetAudit := false
 	for _, entry := range resetLedger.Audit {
 		if entry.Action == "status_changed" && entry.ToStatus == ACStatusUncompleted && entry.Note != "" {
 			resetAudits++
 		}
+		if entry.Action == "updated" && entry.ToStatus == ACStatusUncompleted && entry.Note == "reset to uncompleted because acceptance criterion title changed" {
+			combinedResetAudit = true
+		}
 	}
-	if resetAudits < 2 {
-		t.Fatalf("expected traceable title and evidence reset audits, got %d", resetAudits)
+	if resetAudits < 2 || !combinedResetAudit {
+		t.Fatalf("expected traceable title and evidence reset audits (including combined patch), got status_changes=%d combined=%t", resetAudits, combinedResetAudit)
 	}
 
 	verifyWhitespace := httptest.NewRecorder()
@@ -727,7 +773,7 @@ func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
 		t.Fatalf("verify before whitespace update: %d %s", verifyWhitespace.Code, verifyWhitespace.Body.String())
 	}
 	whitespace := httptest.NewRecorder()
-	whitespaceReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{"title": "  changed acceptance target  "})
+	whitespaceReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{"title": "  new target while uncompleted  "})
 	whitespaceReq = withURLParams(whitespaceReq, "id", issueID, "acId", ac.ID)
 	testHandler.UpdateIssueAC(whitespace, whitespaceReq)
 	var whitespaceResult IssueACResponse
