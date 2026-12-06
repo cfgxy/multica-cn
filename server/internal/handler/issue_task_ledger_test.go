@@ -599,3 +599,175 @@ func TestIssueLedger_CompositeSummary(t *testing.T) {
 		t.Errorf("expected AC1 to link to 1 TODO, got %d: %v", len(ac1.LinkedTodoIDs), ac1.LinkedTodoIDs)
 	}
 }
+
+func TestIssueACOwnershipAndVerificationReset(t *testing.T) {
+	issueID := createLedgerTestIssue(t, "AC ownership source", "## 验收标准\n- **AC1**：original acceptance target")
+	otherIssueID := createLedgerTestIssue(t, "AC ownership other", "plain description")
+
+	list := httptest.NewRecorder()
+	listReq := newRequest("GET", "/api/issues/"+issueID+"/ac", nil)
+	listReq = withURLParam(listReq, "id", issueID)
+	testHandler.ListIssueACs(list, listReq)
+	var acs []IssueACResponse
+	if err := json.NewDecoder(list.Body).Decode(&acs); err != nil || len(acs) != 1 {
+		t.Fatalf("list source ACs: err=%v count=%d", err, len(acs))
+	}
+	ac := acs[0]
+
+	verify := httptest.NewRecorder()
+	verifyReq := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac.ID+"/verify", map[string]any{
+		"evidence": []map[string]any{{"type": "test", "note": "verified before reset"}},
+	})
+	verifyReq = withURLParams(verifyReq, "id", issueID, "acId", ac.ID)
+	testHandler.VerifyIssueAC(verify, verifyReq)
+	if verify.Code != http.StatusOK {
+		t.Fatalf("verify source AC: %d %s", verify.Code, verify.Body.String())
+	}
+
+	ledgerBefore := httptest.NewRecorder()
+	ledgerBeforeReq := newRequest("GET", "/api/issues/"+issueID+"/ledger", nil)
+	ledgerBeforeReq = withURLParam(ledgerBeforeReq, "id", issueID)
+	testHandler.GetIssueLedger(ledgerBefore, ledgerBeforeReq)
+	var before IssueLedgerResponse
+	if err := json.NewDecoder(ledgerBefore.Body).Decode(&before); err != nil {
+		t.Fatalf("decode source ledger before cross-issue requests: %v", err)
+	}
+
+	for name, handler := range map[string]func(http.ResponseWriter, *http.Request){
+		"verify": testHandler.VerifyIssueAC,
+		"reject": testHandler.RejectIssueAC,
+	} {
+		w := httptest.NewRecorder()
+		body := map[string]any{"reason": "must not be written"}
+		if name == "verify" {
+			body = map[string]any{"evidence": []map[string]any{{"type": "test", "note": "must not be written"}}}
+		}
+		req := newRequest("POST", "/api/issues/"+otherIssueID+"/ac/"+ac.ID+"/"+name, body)
+		req = withURLParams(req, "id", otherIssueID, "acId", ac.ID)
+		handler(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("cross-issue %s status=%d want 404: %s", name, w.Code, w.Body.String())
+		}
+	}
+
+	ledgerAfter := httptest.NewRecorder()
+	ledgerAfterReq := newRequest("GET", "/api/issues/"+issueID+"/ledger", nil)
+	ledgerAfterReq = withURLParam(ledgerAfterReq, "id", issueID)
+	testHandler.GetIssueLedger(ledgerAfter, ledgerAfterReq)
+	var after IssueLedgerResponse
+	if err := json.NewDecoder(ledgerAfter.Body).Decode(&after); err != nil {
+		t.Fatalf("decode source ledger after cross-issue requests: %v", err)
+	}
+	if len(after.Audit) != len(before.Audit) || after.ACs[0].Status != ACStatusVerified {
+		t.Fatalf("cross-issue requests mutated source ledger: before=%d after=%d status=%s", len(before.Audit), len(after.Audit), after.ACs[0].Status)
+	}
+
+	update := httptest.NewRecorder()
+	updateReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{
+		"title":  "changed acceptance target",
+		"status": ACStatusPendingVerification,
+	})
+	updateReq = withURLParams(updateReq, "id", issueID, "acId", ac.ID)
+	testHandler.UpdateIssueAC(update, updateReq)
+	if update.Code != http.StatusOK {
+		t.Fatalf("update changed title: %d %s", update.Code, update.Body.String())
+	}
+	var titleReset IssueACResponse
+	_ = json.NewDecoder(update.Body).Decode(&titleReset)
+	if titleReset.Status != ACStatusUncompleted || titleReset.VerifiedAt != nil || titleReset.VerifiedByID != nil || titleReset.VerifiedByType != nil {
+		t.Fatalf("title change did not clear verification state: %+v", titleReset)
+	}
+
+	verifyAgain := httptest.NewRecorder()
+	verifyAgainReq := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac.ID+"/verify", map[string]any{
+		"evidence": []map[string]any{{"type": "test", "note": "verified for evidence reset"}},
+	})
+	verifyAgainReq = withURLParams(verifyAgainReq, "id", issueID, "acId", ac.ID)
+	testHandler.VerifyIssueAC(verifyAgain, verifyAgainReq)
+	if verifyAgain.Code != http.StatusOK {
+		t.Fatalf("reverify source AC: %d %s", verifyAgain.Code, verifyAgain.Body.String())
+	}
+
+	clearEvidence := httptest.NewRecorder()
+	clearEvidenceReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{"evidence": []map[string]any{}})
+	clearEvidenceReq = withURLParams(clearEvidenceReq, "id", issueID, "acId", ac.ID)
+	testHandler.UpdateIssueAC(clearEvidence, clearEvidenceReq)
+	if clearEvidence.Code != http.StatusOK {
+		t.Fatalf("clear AC evidence: %d %s", clearEvidence.Code, clearEvidence.Body.String())
+	}
+	var evidenceReset IssueACResponse
+	_ = json.NewDecoder(clearEvidence.Body).Decode(&evidenceReset)
+	if evidenceReset.Status != ACStatusUncompleted || evidenceReset.VerifiedAt != nil || evidenceReset.VerifiedByID != nil || evidenceReset.VerifiedByType != nil {
+		t.Fatalf("cleared evidence did not reset verification state: %+v", evidenceReset)
+	}
+
+	ledgerReset := httptest.NewRecorder()
+	ledgerResetReq := newRequest("GET", "/api/issues/"+issueID+"/ledger", nil)
+	ledgerResetReq = withURLParam(ledgerResetReq, "id", issueID)
+	testHandler.GetIssueLedger(ledgerReset, ledgerResetReq)
+	var resetLedger IssueLedgerResponse
+	_ = json.NewDecoder(ledgerReset.Body).Decode(&resetLedger)
+	resetAudits := 0
+	for _, entry := range resetLedger.Audit {
+		if entry.Action == "status_changed" && entry.ToStatus == ACStatusUncompleted && entry.Note != "" {
+			resetAudits++
+		}
+	}
+	if resetAudits < 2 {
+		t.Fatalf("expected traceable title and evidence reset audits, got %d", resetAudits)
+	}
+
+	verifyWhitespace := httptest.NewRecorder()
+	verifyWhitespaceReq := newRequest("POST", "/api/issues/"+issueID+"/ac/"+ac.ID+"/verify", map[string]any{
+		"evidence": []map[string]any{{"type": "test", "note": "verified before whitespace update"}},
+	})
+	verifyWhitespaceReq = withURLParams(verifyWhitespaceReq, "id", issueID, "acId", ac.ID)
+	testHandler.VerifyIssueAC(verifyWhitespace, verifyWhitespaceReq)
+	if verifyWhitespace.Code != http.StatusOK {
+		t.Fatalf("verify before whitespace update: %d %s", verifyWhitespace.Code, verifyWhitespace.Body.String())
+	}
+	whitespace := httptest.NewRecorder()
+	whitespaceReq := newRequest("PATCH", "/api/issues/"+issueID+"/ac/"+ac.ID, map[string]any{"title": "  changed acceptance target  "})
+	whitespaceReq = withURLParams(whitespaceReq, "id", issueID, "acId", ac.ID)
+	testHandler.UpdateIssueAC(whitespace, whitespaceReq)
+	var whitespaceResult IssueACResponse
+	_ = json.NewDecoder(whitespace.Body).Decode(&whitespaceResult)
+	if whitespace.Code != http.StatusOK || whitespaceResult.Status != ACStatusVerified || whitespaceResult.VerifiedAt == nil {
+		t.Fatalf("whitespace-only title change unexpectedly reset AC: status=%d result=%+v", whitespace.Code, whitespaceResult)
+	}
+}
+
+func TestIssueLedgerValidationDoesNotAdvanceRevision(t *testing.T) {
+	issueID := createLedgerTestIssue(t, "ledger validation", "plain description")
+	getRevision := func() int64 {
+		w := httptest.NewRecorder()
+		req := newRequest("GET", "/api/issues/"+issueID, nil)
+		req = withURLParam(req, "id", issueID)
+		testHandler.GetIssue(w, req)
+		var issue IssueResponse
+		_ = json.NewDecoder(w.Body).Decode(&issue)
+		return issue.Revision
+	}
+
+	beforeExtract := getRevision()
+	extract := httptest.NewRecorder()
+	extractReq := newRequest("POST", "/api/issues/"+issueID+"/ac/extract", map[string]any{"expected_revision": beforeExtract})
+	extractReq = withURLParam(extractReq, "id", issueID)
+	testHandler.ExtractIssueACs(extract, extractReq)
+	if extract.Code != http.StatusOK || getRevision() != beforeExtract {
+		t.Fatalf("empty extraction changed revision: status=%d before=%d after=%d", extract.Code, beforeExtract, getRevision())
+	}
+
+	beforeTodo := getRevision()
+	invalidTodo := httptest.NewRecorder()
+	invalidTodoReq := newRequest("POST", "/api/issues/"+issueID+"/todos", map[string]any{
+		"title":             "invalid assignee should not advance revision",
+		"assignee_id":       "not-a-uuid",
+		"expected_revision": beforeTodo,
+	})
+	invalidTodoReq = withURLParam(invalidTodoReq, "id", issueID)
+	testHandler.CreateIssueTodo(invalidTodo, invalidTodoReq)
+	if invalidTodo.Code != http.StatusBadRequest || getRevision() != beforeTodo {
+		t.Fatalf("invalid todo changed revision: status=%d before=%d after=%d", invalidTodo.Code, beforeTodo, getRevision())
+	}
+}

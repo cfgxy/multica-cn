@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"github.com/multica-ai/multica/server/internal/cli"
 )
@@ -39,7 +42,7 @@ func TestIssueTaskLedgerCommandsRegistration(t *testing.T) {
 
 	// Verify subcommands of ac
 	acSubcommands := issueACCmd.Commands()
-	expectedACSubs := map[string]bool{"list": false, "extract": false, "add": false, "verify": false, "reject": false, "delete": false}
+	expectedACSubs := map[string]bool{"list": false, "extract": false, "add": false, "update": false, "verify": false, "reject": false, "reopen": false, "delete": false}
 	for _, cmd := range acSubcommands {
 		if _, ok := expectedACSubs[cmd.Name()]; ok {
 			expectedACSubs[cmd.Name()] = true
@@ -106,6 +109,48 @@ func TestResolveACID(t *testing.T) {
 	_, err = resolveACID(context.Background(), client, "issue-1", "AC99")
 	if err == nil {
 		t.Errorf("expected error for non-existent AC key, got nil")
+	}
+}
+
+func TestRunIssueACUpdatePatchesResolvedAC(t *testing.T) {
+	const issueID = "11111111-1111-1111-1111-111111111111"
+	const acID = "22222222-2222-2222-2222-222222222222"
+	var patchBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/"+issueID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": issueID, "identifier": "MUL-1", "title": "test issue"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/issues/"+issueID+"/ac":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": acID, "key": "AC1", "title": "old target"}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/issues/"+issueID+"/ac/"+acID:
+			if err := json.NewDecoder(r.Body).Decode(&patchBody); err != nil {
+				t.Fatalf("decode patch body: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": acID, "key": "AC1", "title": patchBody["title"], "status": "uncompleted"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("MULTICA_SERVER_URL", srv.URL)
+	t.Setenv("MULTICA_WORKSPACE_ID", "ws-1")
+	t.Setenv("MULTICA_TOKEN", "test-token")
+
+	cmd := &cobra.Command{Use: "update"}
+	cmd.Flags().String("title", "", "")
+	cmd.Flags().Int64("expected-revision", 0, "")
+	cmd.Flags().String("output", "json", "")
+	_ = cmd.Flags().Set("title", "Owner-approved target")
+	_ = cmd.Flags().Set("expected-revision", "7")
+	if _, err := captureStdout(t, func() error {
+		return runIssueACUpdate(cmd, []string{issueID, "AC1"})
+	}); err != nil {
+		t.Fatalf("runIssueACUpdate: %v", err)
+	}
+	if patchBody["title"] != "Owner-approved target" || patchBody["expected_revision"] != float64(7) {
+		t.Fatalf("PATCH body = %#v", patchBody)
 	}
 }
 

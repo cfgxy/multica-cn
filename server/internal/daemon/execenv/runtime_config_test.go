@@ -2306,3 +2306,19 @@ func TestMentionsSectionTeachesCommentAnchor(t *testing.T) {
 		t.Error("the comment anchor is listed after the side-effecting mentions; the no-side-effect forms must stay grouped, or the reader carries the notify/spawn prior into a render-only link")
 	}
 }
+
+func TestIssueLedgerProtocolProtectsOwnerAcceptanceTargets(t *testing.T) {
+	out := buildMetaSkillContent("claude", TaskContextForEnv{IssueID: "issue-1"})
+	for _, want := range []string{
+		"**AC Ownership Boundary**",
+		"AC text is the Owner's acceptance target",
+		"do not change it because a TODO changed or implementation is blocked",
+		"Update AC text only when the Owner explicitly changes the requirement",
+		"then return it to uncompleted and re-verify it",
+		"multica issue ac update <issue-id> <ac-id-or-key> --title",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("issue ledger protocol missing %q", want)
+		}
+	}
+}
