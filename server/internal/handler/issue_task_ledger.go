@@ -662,12 +662,6 @@ func (h *Handler) ExtractIssueACs(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	if req.ExpectedRevision != nil {
-		if !h.bumpIssueRevisionGuardedHelper(w, r, issue.ID, issue.WorkspaceID, req.ExpectedRevision) {
-			return
-		}
-	}
-
 	desc := ""
 	if req.Description != nil {
 		desc = *req.Description
@@ -701,6 +695,31 @@ func (h *Handler) ExtractIssueACs(w http.ResponseWriter, r *http.Request) {
 	existingByKey := make(map[string]db.IssueAcceptanceCriterium)
 	for _, ex := range existing {
 		existingByKey[strings.ToUpper(strings.TrimSpace(ex.Key))] = ex
+	}
+
+	hasNewItems := false
+	for _, item := range parsedItems {
+		if _, found := existingByKey[strings.ToUpper(strings.TrimSpace(item.Key))]; !found {
+			hasNewItems = true
+			break
+		}
+	}
+	if !hasNewItems {
+		resp := make([]IssueACResponse, len(existing))
+		for i, ac := range existing {
+			resp[i] = issueACToResponse(ac)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"extracted_count": 0,
+			"acs":             resp,
+		})
+		return
+	}
+
+	if req.ExpectedRevision != nil {
+		if !h.bumpIssueRevisionGuardedHelper(w, r, issue.ID, issue.WorkspaceID, req.ExpectedRevision) {
+			return
+		}
 	}
 
 	extractedCount := 0
@@ -850,8 +869,15 @@ func (h *Handler) UpdateIssueAC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	title := existing.Title
-	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
-		title = strings.TrimSpace(*req.Title)
+	titleChanged := false
+	if req.Title != nil {
+		newTitle := strings.TrimSpace(*req.Title)
+		if newTitle == "" {
+			writeError(w, http.StatusBadRequest, "title is required")
+			return
+		}
+		title = newTitle
+		titleChanged = newTitle != strings.TrimSpace(existing.Title)
 	}
 
 	status := existing.Status
@@ -886,8 +912,24 @@ func (h *Handler) UpdateIssueAC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	evidenceBytes := existing.Evidence
+	evidenceCleared := req.Evidence != nil && !hasNonEmptyEvidence(*req.Evidence)
 	if req.Evidence != nil {
 		evidenceBytes, _ = json.Marshal(*req.Evidence)
+	}
+
+	resetReasons := make([]string, 0, 2)
+	if titleChanged {
+		resetReasons = append(resetReasons, "acceptance criterion title changed")
+	}
+	if evidenceCleared {
+		resetReasons = append(resetReasons, "acceptance criterion evidence was cleared")
+	}
+	if len(resetReasons) > 0 && status != ACStatusUncompleted {
+		status = ACStatusUncompleted
+		verifiedAt = pgtype.Timestamptz{Valid: false}
+		verifiedByType = pgtype.Text{Valid: false}
+		verifiedByID = pgtype.UUID{Valid: false}
+		rejectionReason = ""
 	}
 
 	pos := existing.Position
@@ -920,6 +962,10 @@ func (h *Handler) UpdateIssueAC(w http.ResponseWriter, r *http.Request) {
 
 	// Audit trail
 	action := "updated"
+	auditNote := rejectionReason
+	if len(resetReasons) > 0 {
+		auditNote = "reset to uncompleted because " + strings.Join(resetReasons, " and ")
+	}
 	if status != fromStatus {
 		action = "status_changed"
 	}
@@ -935,7 +981,7 @@ func (h *Handler) UpdateIssueAC(w http.ResponseWriter, r *http.Request) {
 		ActorType:   actorType,
 		ActorID:     actorUUID,
 		Evidence:    evidenceBytes,
-		Note:        rejectionReason,
+		Note:        auditNote,
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record task state audit: "+err.Error())
 		return
@@ -979,6 +1025,11 @@ func (h *Handler) VerifyIssueAC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to get acceptance criterion")
+		return
+	}
+
+	if existing.IssueID != issue.ID {
+		writeError(w, http.StatusNotFound, "acceptance criterion does not belong to this issue")
 		return
 	}
 
@@ -1075,6 +1126,11 @@ func (h *Handler) RejectIssueAC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to get acceptance criterion")
+		return
+	}
+
+	if existing.IssueID != issue.ID {
+		writeError(w, http.StatusNotFound, "acceptance criterion does not belong to this issue")
 		return
 	}
 
@@ -1280,6 +1336,11 @@ func (h *Handler) DeleteIssueAC(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := h.Queries.DeleteIssueAC(r.Context(), acID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete acceptance criterion")
+		return
+	}
+
 	if err := h.recordTaskStateAudit(r.Context(), db.CreateTaskStateAuditParams{
 		ID:          uuidToPG(uuid.New()),
 		WorkspaceID: issue.WorkspaceID,
@@ -1295,11 +1356,6 @@ func (h *Handler) DeleteIssueAC(w http.ResponseWriter, r *http.Request) {
 		Note:        fmt.Sprintf("deleted AC %s: %s", existing.Key, existing.Title),
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record task state audit: "+err.Error())
-		return
-	}
-
-	if err := h.Queries.DeleteIssueAC(r.Context(), acID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to delete acceptance criterion")
 		return
 	}
 
@@ -1388,6 +1444,19 @@ func (h *Handler) CreateIssueTodo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var assigneeType pgtype.Text
+	if req.AssigneeType != nil && *req.AssigneeType != "" {
+		assigneeType = pgtype.Text{String: *req.AssigneeType, Valid: true}
+	}
+	var assigneeID pgtype.UUID
+	if req.AssigneeID != nil && *req.AssigneeID != "" {
+		var valid bool
+		assigneeID, valid = parseUUIDOrBadRequest(w, *req.AssigneeID, "assignee_id")
+		if !valid {
+			return
+		}
+	}
+
 	if req.ExpectedRevision != nil {
 		if !h.bumpIssueRevisionGuardedHelper(w, r, issue.ID, issue.WorkspaceID, req.ExpectedRevision) {
 			return
@@ -1408,19 +1477,6 @@ func (h *Handler) CreateIssueTodo(w http.ResponseWriter, r *http.Request) {
 	evidenceBytes, _ := json.Marshal(req.Evidence)
 	if req.Evidence == nil {
 		evidenceBytes = []byte("[]")
-	}
-
-	var assigneeType pgtype.Text
-	if req.AssigneeType != nil && *req.AssigneeType != "" {
-		assigneeType = pgtype.Text{String: *req.AssigneeType, Valid: true}
-	}
-	var assigneeID pgtype.UUID
-	if req.AssigneeID != nil && *req.AssigneeID != "" {
-		var valid bool
-		assigneeID, valid = parseUUIDOrBadRequest(w, *req.AssigneeID, "assignee_id")
-		if !valid {
-			return
-		}
 	}
 
 	todoID := uuidToPG(uuid.New())
@@ -1810,6 +1866,11 @@ func (h *Handler) DeleteIssueTodo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := h.Queries.DeleteIssueTodo(r.Context(), todoID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete todo")
+		return
+	}
+
 	if err := h.recordTaskStateAudit(r.Context(), db.CreateTaskStateAuditParams{
 		ID:          uuidToPG(uuid.New()),
 		WorkspaceID: issue.WorkspaceID,
@@ -1825,11 +1886,6 @@ func (h *Handler) DeleteIssueTodo(w http.ResponseWriter, r *http.Request) {
 		Note:        fmt.Sprintf("deleted TODO: %s", existing.Title),
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record task state audit: "+err.Error())
-		return
-	}
-
-	if err := h.Queries.DeleteIssueTodo(r.Context(), todoID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to delete todo")
 		return
 	}
 

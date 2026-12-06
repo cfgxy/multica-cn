@@ -11,7 +11,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/cli"
 )
 
-// Issue AC CLI commands: multica issue ac {list|extract|add|verify|reject|delete}
+// Issue AC CLI commands: multica issue ac {list|extract|add|update|verify|reject|delete}
 var issueACCmd = &cobra.Command{
 	Use:   "ac",
 	Short: "Work with issue acceptance criteria (AC)",
@@ -37,6 +37,13 @@ var issueACAddCmd = &cobra.Command{
 	Short: "Add a structured acceptance criterion",
 	Args:  exactArgs(1),
 	RunE:  runIssueACAdd,
+}
+
+var issueACUpdateCmd = &cobra.Command{
+	Use:   "update <issue-id> <ac-id-or-key>",
+	Short: "Update an acceptance criterion title after an Owner-approved requirement change",
+	Args:  exactArgs(2),
+	RunE:  runIssueACUpdate,
 }
 
 var issueACVerifyCmd = &cobra.Command{
@@ -125,6 +132,7 @@ func init() {
 	issueACCmd.AddCommand(issueACListCmd)
 	issueACCmd.AddCommand(issueACExtractCmd)
 	issueACCmd.AddCommand(issueACAddCmd)
+	issueACCmd.AddCommand(issueACUpdateCmd)
 	issueACCmd.AddCommand(issueACVerifyCmd)
 	issueACCmd.AddCommand(issueACRejectCmd)
 	issueACCmd.AddCommand(issueACReopenCmd)
@@ -146,6 +154,11 @@ func init() {
 	issueACAddCmd.Flags().String("status", "uncompleted", "AC status (uncompleted, pending_verification, verified, rejected)")
 	issueACAddCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
 	issueACAddCmd.Flags().String("output", "json", "Output format: table or json")
+
+	issueACUpdateCmd.Flags().String("title", "", "Updated AC title / acceptance criterion description")
+	_ = issueACUpdateCmd.MarkFlagRequired("title")
+	issueACUpdateCmd.Flags().Int64("expected-revision", 0, "Expected issue revision for optimistic concurrency")
+	issueACUpdateCmd.Flags().String("output", "json", "Output format: table or json")
 
 	issueACVerifyCmd.Flags().String("evidence", "", "Verification evidence summary or text (required if no --evidence-url or --evidence-note)")
 	issueACVerifyCmd.Flags().String("note", "", "Verification note")
@@ -350,6 +363,42 @@ func resolveACID(ctx context.Context, client *cli.APIClient, issueID, input stri
 		}
 	}
 	return "", fmt.Errorf("acceptance criterion %q not found on issue", input)
+}
+
+func runIssueACUpdate(cmd *cobra.Command, args []string) error {
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+
+	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	if err != nil {
+		return err
+	}
+	acID, err := resolveACID(ctx, client, issueRef.ID, args[1])
+	if err != nil {
+		return err
+	}
+
+	title, _ := cmd.Flags().GetString("title")
+	body := map[string]any{"title": title}
+	if expectedRev, _ := cmd.Flags().GetInt64("expected-revision"); expectedRev > 0 {
+		body["expected_revision"] = expectedRev
+	}
+
+	var updated map[string]any
+	if err := client.PatchJSON(ctx, "/api/issues/"+issueRef.ID+"/ac/"+acID, body, &updated); err != nil {
+		return fmt.Errorf("update AC: %w", err)
+	}
+
+	output, _ := cmd.Flags().GetString("output")
+	if output == "table" {
+		fmt.Printf("Updated %s: %s [Status: %s]\n", updated["key"], updated["title"], updated["status"])
+		return nil
+	}
+	return cli.PrintJSON(os.Stdout, updated)
 }
 
 func runIssueACVerify(cmd *cobra.Command, args []string) error {
