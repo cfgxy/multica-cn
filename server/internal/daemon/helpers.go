@@ -30,6 +30,18 @@ func durationFromEnv(key string, fallback time.Duration) (time.Duration, error) 
 	return d, nil
 }
 
+func int64FromEnv(key string, fallback int64) (int64, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: invalid integer %q: %w", key, value, err)
+	}
+	return parsed, nil
+}
+
 // dayUnit matches a decimal number (with optional leading digits) followed by
 // `d` (days), so both "5d" and "1.5d" are captured whole and expanded to hours.
 var dayUnit = regexp.MustCompile(`(\d*\.\d+|\d+)d`)

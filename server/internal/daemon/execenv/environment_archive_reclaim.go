@@ -74,11 +74,17 @@ func LockEnvironmentArchiveRepositories(ctx context.Context, path string) (func(
 // capture. Moving to a unique tombstone first prevents removal of a newly
 // created environment at the original path.
 func ReclaimEnvironmentArchive(ctx context.Context, workspacesRoot, id string) error {
-	manifest, err := ReadEnvironmentArchive(workspacesRoot, id)
+	return ReclaimEnvironmentArchiveAt(ctx, workspacesRoot, "", id)
+}
+
+// ReclaimEnvironmentArchiveAt reclaims an archive stored on an independent
+// archive volume while keeping the source/tombstone on the workspace volume.
+func ReclaimEnvironmentArchiveAt(ctx context.Context, workspacesRoot, archiveRoot, id string) error {
+	manifest, err := ReadEnvironmentArchiveAt(workspacesRoot, archiveRoot, id)
 	if err != nil {
 		return err
 	}
-	if err := VerifyEnvironmentArchive(ctx, workspacesRoot, id); err != nil {
+	if err := VerifyEnvironmentArchiveAt(ctx, workspacesRoot, archiveRoot, id); err != nil {
 		return err
 	}
 	path := filepath.Join(workspacesRoot, filepath.FromSlash(manifest.RelativeRoot))

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,16 +30,23 @@ type worktreeArchiveRequest struct {
 }
 
 type worktreeArchiveResult struct {
-	EnvironmentID string `json:"environment_id"`
-	WorkspaceID   string `json:"workspace_id"`
-	TaskID        string `json:"task_id"`
-	Revision      string `json:"revision"`
-	ArchiveID     string `json:"archive_id"`
-	Reason        string `json:"reason"`
-	OriginalBytes int64  `json:"original_bytes"`
-	ArchiveBytes  int64  `json:"archive_bytes"`
-	Reclaimed     bool   `json:"reclaimed"`
-	Restored      bool   `json:"restored"`
+	EnvironmentID          string  `json:"environment_id"`
+	WorkspaceID            string  `json:"workspace_id"`
+	TaskID                 string  `json:"task_id"`
+	Revision               string  `json:"revision"`
+	ArchiveID              string  `json:"archive_id"`
+	Reason                 string  `json:"reason"`
+	OriginalBytes          int64   `json:"original_bytes"`
+	ArchiveBytes           int64   `json:"archive_bytes"`
+	ArchiveDiskBytes       int64   `json:"archive_disk_bytes,omitempty"`
+	EstimatedRequiredBytes int64   `json:"estimated_required_bytes,omitempty"`
+	FreeBytesBefore        *uint64 `json:"free_bytes_before,omitempty"`
+	FreeBytesAfter         *uint64 `json:"free_bytes_after,omitempty"`
+	NetFreedBytes          int64   `json:"net_freed_bytes,omitempty"`
+	ExpectedNetFreedBytes  int64   `json:"expected_net_freed_bytes,omitempty"`
+	SameFilesystem         bool    `json:"same_filesystem,omitempty"`
+	Reclaimed              bool    `json:"reclaimed"`
+	Restored               bool    `json:"restored"`
 }
 
 type worktreeArchiveSummary struct {
@@ -113,6 +121,53 @@ func archiveOperationID(profile, workspaceID, environmentID, revision, operation
 	return hex.EncodeToString(digest[:])
 }
 
+func estimateArchivePeakBytes(root string, excluded []string) int64 {
+	const safetyMargin = 64 << 20
+	excludedSet := make([]string, 0, len(excluded))
+	for _, rel := range excluded {
+		excludedSet = append(excludedSet, filepath.ToSlash(filepath.Clean(rel)))
+	}
+	var payloadBytes, gitBytes, maxRepoGitBytes int64
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		for _, ex := range excludedSet {
+			if slash == ex || strings.HasPrefix(slash, ex+"/") {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+		}
+		if entry.Name() == ".git" {
+			repoDir := filepath.Dir(path)
+			if repoSize := dirSize(repoDir); repoSize > 0 {
+				gitBytes += repoSize
+				if repoSize > maxRepoGitBytes {
+					maxRepoGitBytes = repoSize
+				}
+			}
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if entry.Type().IsRegular() {
+			if info, infoErr := entry.Info(); infoErr == nil {
+				payloadBytes += info.Size()
+			}
+		}
+		return nil
+	})
+	return payloadBytes + gitBytes + maxRepoGitBytes + safetyMargin
+}
+
 func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision, operationID string) worktreeArchiveResult {
 	result := worktreeArchiveResult{}
 	owner, release, reason := d.lockArchiveEnvironment(ctx, path)
@@ -146,13 +201,6 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 		result.Reason = "preview_changed"
 		return result
 	}
-	if free, err := environmentFreeBytes(d.cfg.WorkspacesRoot); err != nil {
-		result.Reason = "disk_space_unavailable"
-		return result
-	} else if free != nil && *free < 64<<20 {
-		result.Reason = "insufficient_archive_space"
-		return result
-	}
 	result.ArchiveID = archiveOperationID(d.cfg.Profile, owner.WorkspaceID, result.EnvironmentID, revision, operationID)
 	caches, _, err := d.scanWorktreeCaches(ctx, path)
 	if err != nil {
@@ -163,8 +211,56 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 	for _, cache := range caches {
 		excluded = append(excluded, filepath.FromSlash(cache.Path))
 	}
+	archiveRoot := d.environmentArchiveDir()
+	sameFS, _ := d.pathsSameFilesystem(d.cfg.WorkspacesRoot, archiveRoot)
+	result.SameFilesystem = sameFS
+
+	workspaceFreeBefore, _ := d.freeBytesForPath(d.cfg.WorkspacesRoot)
+	archiveFreeBefore, err := d.freeBytesForPath(archiveRoot)
+	if err != nil {
+		result.Reason = "disk_space_unavailable"
+		return result
+	}
+	if workspaceFreeBefore != nil {
+		result.FreeBytesBefore = workspaceFreeBefore
+	} else {
+		result.FreeBytesBefore = archiveFreeBefore
+	}
+	result.FreeBytesAfter = result.FreeBytesBefore
+	result.EstimatedRequiredBytes = estimateArchivePeakBytes(path, excluded)
+
+	opScope := environmentOperationScope{WorkspaceID: owner.WorkspaceID}
+	if status, statusErr := d.environmentTaskGCStatus(ctx, path, owner, nil); statusErr == nil && status.RuntimeID != "" {
+		opScope.RuntimeID = status.RuntimeID
+	} else if meta, metaErr := execenv.ReadGCMeta(path); metaErr == nil && meta.RuntimeID != "" {
+		opScope.RuntimeID = meta.RuntimeID
+	}
+	policy, policyErr := d.loadEnvironmentPolicy(opScope)
+	if policyErr != nil {
+		policy = d.defaultEnvironmentPolicy()
+	}
+	minimumFree := policy.MinimumFreeBytes
+	if minimumFree <= 0 {
+		minimumFree = d.cfg.EnvironmentMinimumFreeBytes
+	}
+	if minimumFree <= 0 {
+		minimumFree = 5 << 30
+	}
+	if archiveFreeBefore != nil && *archiveFreeBefore <= uint64(minimumFree) {
+		result.Reason = "low_disk_watermark"
+		return result
+	}
+	if archiveFreeBefore != nil && *archiveFreeBefore < uint64(result.EstimatedRequiredBytes)+uint64(minimumFree) {
+		result.Reason = "insufficient_archive_space"
+		return result
+	}
+	if _, _, quotaReason := d.enforceLocalArchiveLimits(ctx, opScope, policy, archiveRoot, result.EstimatedRequiredBytes); quotaReason != "" {
+		result.Reason = quotaReason
+		return result
+	}
+
 	manifest, err := execenv.CaptureEnvironmentArchive(ctx, execenv.EnvironmentArchiveRequest{
-		WorkspacesRoot: d.cfg.WorkspacesRoot, EnvRoot: path, Profile: d.cfg.Profile, BackendURL: d.cfg.ServerBaseURL,
+		WorkspacesRoot: d.cfg.WorkspacesRoot, ArchiveRoot: archiveRoot, EnvRoot: path, Profile: d.cfg.Profile, BackendURL: d.cfg.ServerBaseURL,
 		ID: result.ArchiveID, Revision: revision, ExcludedCaches: excluded,
 	})
 	if err != nil {
@@ -172,6 +268,11 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 		return result
 	}
 	result.ArchiveBytes = manifest.PayloadBytes
+	result.ArchiveDiskBytes = dirSize(filepath.Join(archiveRoot, result.ArchiveID))
+	if freeAfter, err := d.freeBytesForPath(d.cfg.WorkspacesRoot); err == nil {
+		result.FreeBytesAfter = freeAfter
+	}
+
 	status, err := d.environmentTaskGCStatus(ctx, path, owner, nil)
 	if err != nil || !isAgentTaskTerminal(status.Status) {
 		result.Reason = "active"
@@ -192,18 +293,55 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 			return result
 		}
 	}
-	if err := execenv.ReclaimEnvironmentArchive(ctx, d.cfg.WorkspacesRoot, result.ArchiveID); err != nil {
+
+	enforceNetFree := sameFS && (d.cfg.EnvironmentRequireNetFree || (workspaceFreeBefore != nil && *workspaceFreeBefore < uint64(minimumFree)*2))
+	if enforceNetFree && result.ArchiveDiskBytes >= result.OriginalBytes {
+		_ = execenv.RemoveEnvironmentArchive(d.cfg.WorkspacesRoot, archiveRoot, result.ArchiveID)
+		result.ExpectedNetFreedBytes = result.OriginalBytes - result.ArchiveDiskBytes
+		if freeAfter, err := d.freeBytesForPath(d.cfg.WorkspacesRoot); err == nil {
+			result.FreeBytesAfter = freeAfter
+			if result.FreeBytesBefore != nil && result.FreeBytesAfter != nil {
+				result.NetFreedBytes = int64(*result.FreeBytesAfter) - int64(*result.FreeBytesBefore)
+			}
+		}
+		result.Reason = "no_net_space_freed"
+		return result
+	}
+
+	if err := execenv.ReclaimEnvironmentArchiveAt(ctx, d.cfg.WorkspacesRoot, archiveRoot, result.ArchiveID); err != nil {
 		d.logger.Warn("archive reclamation retained recovery data", "task_id", owner.TaskID, "error", err)
 		result.Reason = "reclaim_failed"
 		return result
 	}
 	result.Reclaimed = true
+	if sameFS {
+		result.ExpectedNetFreedBytes = result.OriginalBytes - result.ArchiveDiskBytes
+	} else {
+		result.ExpectedNetFreedBytes = result.OriginalBytes
+	}
+	if freeAfter, err := d.freeBytesForPath(d.cfg.WorkspacesRoot); err == nil {
+		result.FreeBytesAfter = freeAfter
+		if result.FreeBytesBefore != nil && result.FreeBytesAfter != nil {
+			result.NetFreedBytes = int64(*result.FreeBytesAfter) - int64(*result.FreeBytesBefore)
+		}
+	}
+	d.logger.Info("environment archived and reclaimed",
+		"task_id", owner.TaskID,
+		"archive_id", result.ArchiveID,
+		"same_filesystem", sameFS,
+		"original_bytes", result.OriginalBytes,
+		"archive_disk_bytes", result.ArchiveDiskBytes,
+		"estimated_required_bytes", result.EstimatedRequiredBytes,
+		"expected_net_freed_bytes", result.ExpectedNetFreedBytes,
+		"net_freed_bytes", result.NetFreedBytes,
+	)
 	return result
 }
 
 func (d *Daemon) restoreEnvironmentOperation(ctx context.Context, id, workspaceID string) worktreeArchiveResult {
 	result := worktreeArchiveResult{ArchiveID: id}
-	manifest, err := execenv.ReadEnvironmentArchive(d.cfg.WorkspacesRoot, id)
+	archiveRoot := d.environmentArchiveDir()
+	manifest, err := execenv.ReadEnvironmentArchiveAt(d.cfg.WorkspacesRoot, archiveRoot, id)
 	if err != nil || manifest.Profile != d.cfg.Profile || manifest.BackendURL != d.cfg.ServerBaseURL || (workspaceID != "" && workspaceID != manifest.Owner.WorkspaceID) {
 		result.Reason = "unowned"
 		return result
@@ -238,7 +376,7 @@ func (d *Daemon) restoreEnvironmentOperation(ctx context.Context, id, workspaceI
 		result.Reason = "existing_environment"
 		return result
 	}
-	if _, err := execenv.RestoreEnvironmentArchive(ctx, d.cfg.WorkspacesRoot, id, d.cfg.Profile, d.cfg.ServerBaseURL); err != nil {
+	if _, err := execenv.RestoreEnvironmentArchiveAt(ctx, d.cfg.WorkspacesRoot, archiveRoot, id, d.cfg.Profile, d.cfg.ServerBaseURL); err != nil {
 		result.Reason = "restore_failed"
 		return result
 	}
@@ -248,24 +386,15 @@ func (d *Daemon) restoreEnvironmentOperation(ctx context.Context, id, workspaceI
 
 func (d *Daemon) listEnvironmentArchives(ctx context.Context, workspaceID string) ([]worktreeArchiveSummary, error) {
 	rows := []worktreeArchiveSummary{}
-	root, err := os.OpenRoot(d.cfg.WorkspacesRoot)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	info, err := root.Lstat(".environment-archive")
+	archiveRoot := d.environmentArchiveDir()
+	info, err := os.Lstat(archiveRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return rows, nil
 	}
 	if err != nil || !info.IsDir() || info.Mode()&linkedDirModes != 0 {
 		return nil, errors.New("archive inventory unavailable")
 	}
-	parent, err := root.OpenRoot(".environment-archive")
-	if err != nil {
-		return nil, err
-	}
-	defer parent.Close()
-	entries, err := os.ReadDir(parent.Name())
+	entries, err := os.ReadDir(archiveRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +405,7 @@ func (d *Daemon) listEnvironmentArchives(ctx context.Context, workspaceID string
 		if !entry.IsDir() || entry.Type()&linkedDirModes != 0 || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		manifest, err := execenv.ReadEnvironmentArchive(d.cfg.WorkspacesRoot, entry.Name())
+		manifest, err := execenv.ReadEnvironmentArchiveAt(d.cfg.WorkspacesRoot, archiveRoot, entry.Name())
 		if err != nil {
 			continue
 		}
@@ -291,7 +420,7 @@ func (d *Daemon) listEnvironmentArchives(ctx context.Context, workspaceID string
 			row.ProjectID, row.ProjectName, row.SquadID, row.SquadName = meta.ProjectID, meta.ProjectName, meta.SquadID, meta.SquadName
 			row.Kind = string(meta.Kind)
 		}
-		if _, err := root.Lstat(filepath.FromSlash(manifest.RelativeRoot)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(d.cfg.WorkspacesRoot, filepath.FromSlash(manifest.RelativeRoot))); !errors.Is(err, os.ErrNotExist) {
 			row.RestoreReason = "existing_environment"
 		}
 		rows = append(rows, row)

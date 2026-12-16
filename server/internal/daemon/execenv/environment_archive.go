@@ -21,6 +21,7 @@ const environmentArchiveDir = ".environment-archive"
 // execution reservation, process lock and review exclusion until reclamation.
 type EnvironmentArchiveRequest struct {
 	WorkspacesRoot string
+	ArchiveRoot    string
 	EnvRoot        string
 	ID             string
 	Profile        string
@@ -50,6 +51,10 @@ type EnvironmentArchive struct {
 	ExcludedCaches []string                `json:"excluded_caches"`
 }
 
+var removeArchiveVerify = func(staging *os.Root, rel string) error {
+	return staging.RemoveAll(rel)
+}
+
 func validEnvironmentArchiveID(id string) bool {
 	if len(id) != 64 {
 		return false
@@ -59,12 +64,26 @@ func validEnvironmentArchiveID(id string) bool {
 }
 
 func environmentArchiveParent(workspacesRoot string) (*os.Root, error) {
-	workspace, err := os.OpenRoot(workspacesRoot)
-	if err != nil {
+	return environmentArchiveParentAt(filepath.Join(workspacesRoot, environmentArchiveDir))
+}
+
+func environmentArchiveParentAt(archiveRoot string) (*os.Root, error) {
+	info, err := os.Lstat(archiveRoot)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("environment archive root is a symlink")
+	}
+	if err == nil && !info.IsDir() {
+		return nil, errors.New("environment archive root is not a directory")
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	defer workspace.Close()
-	return openReviewArchiveChild(workspace, environmentArchiveDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(archiveRoot, 0700); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenRoot(archiveRoot)
 }
 
 // EnvironmentArchiveRevision binds a preview to files and Git state. It never
@@ -183,17 +202,21 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 	if err != nil || current != request.Revision {
 		return manifest, errors.New("environment changed after archive preview")
 	}
-	parent, err := environmentArchiveParent(request.WorkspacesRoot)
+	archiveRoot := request.ArchiveRoot
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(request.WorkspacesRoot, environmentArchiveDir)
+	}
+	parent, err := environmentArchiveParentAt(archiveRoot)
 	if err != nil {
 		return manifest, err
 	}
 	defer parent.Close()
 	if _, err := parent.Lstat(request.ID); err == nil {
-		existing, err := ReadEnvironmentArchive(request.WorkspacesRoot, request.ID)
+		existing, err := ReadEnvironmentArchiveAt(request.WorkspacesRoot, request.ArchiveRoot, request.ID)
 		if err != nil || existing.SourceRevision != request.Revision || existing.Owner != manifest.Owner || existing.Profile != request.Profile || existing.BackendURL != request.BackendURL {
 			return manifest, errors.New("archive operation identity already used")
 		}
-		if err := VerifyEnvironmentArchive(ctx, request.WorkspacesRoot, request.ID); err != nil {
+		if err := VerifyEnvironmentArchiveAt(ctx, request.WorkspacesRoot, request.ArchiveRoot, request.ID); err != nil {
 			return manifest, err
 		}
 		return existing, nil
@@ -209,7 +232,7 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 	// Incomplete staging directories contain no published manifest and cannot
 	// authorize reclamation. Remove them after errors or an atomic publication.
 	defer parent.RemoveAll(stagingName)
-	stagingPath := filepath.Join(request.WorkspacesRoot, environmentArchiveDir, stagingName)
+	stagingPath := filepath.Join(archiveRoot, stagingName)
 	repositories, err := environmentGitRepositories(ctx, source)
 	if err != nil {
 		return manifest, err
@@ -231,7 +254,28 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 		if _, err := archiveGit(ctx, filepath.Join(verificationRoot, filepath.FromSlash(repository.Path)), "fsck", "--full"); err != nil {
 			return manifest, fmt.Errorf("verify archived git objects: %w", err)
 		}
+		// Verification is a peak-space operation only. Remove its checkout as
+		// soon as fsck succeeds so it can never become part of the published
+		// archive (and so a failed later step does not leave a second copy).
+		if err := removeArchiveVerify(staging, filepath.Join("verify", fmt.Sprint(number))); err != nil {
+			return manifest, fmt.Errorf("remove archive verification checkout: %w", err)
+		}
+		if _, err := staging.Lstat(filepath.Join("verify", fmt.Sprint(number))); !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				return manifest, errors.New("archive verification checkout still exists")
+			}
+			return manifest, fmt.Errorf("check removed archive verification checkout: %w", err)
+		}
 		manifest.Repositories = append(manifest.Repositories, repository)
+	}
+	if err := removeArchiveVerify(staging, "verify"); err != nil {
+		return manifest, fmt.Errorf("remove archive verification directory: %w", err)
+	}
+	if _, err := staging.Lstat("verify"); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return manifest, errors.New("archive verification directory still exists")
+		}
+		return manifest, fmt.Errorf("check removed archive verification directory: %w", err)
 	}
 	if err := writeEnvironmentArchivePayload(ctx, source, staging, request.ExcludedCaches, &manifest); err != nil {
 		return manifest, err
@@ -250,6 +294,12 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 	if err := verifyEnvironmentArchiveRoot(ctx, staging, manifest); err != nil {
 		return manifest, err
 	}
+	if _, err := staging.Lstat("verify"); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return manifest, errors.New("refusing to publish archive containing verification directory")
+		}
+		return manifest, fmt.Errorf("check archive verification directory before publish: %w", err)
+	}
 	if err := renameArchiveDirectoryNoReplace(parent, stagingName, parent, request.ID); err != nil {
 		return manifest, err
 	}
@@ -263,11 +313,20 @@ func validArchivedRoot(relative string) bool {
 
 // ReadEnvironmentArchive validates identity and paths before exposing a manifest.
 func ReadEnvironmentArchive(workspacesRoot, id string) (EnvironmentArchive, error) {
+	return ReadEnvironmentArchiveAt(workspacesRoot, "", id)
+}
+
+// ReadEnvironmentArchiveAt is the independent-archive-root variant used by
+// daemons that keep archives on a separate filesystem.
+func ReadEnvironmentArchiveAt(workspacesRoot, archiveRoot, id string) (EnvironmentArchive, error) {
 	var manifest EnvironmentArchive
 	if !validEnvironmentArchiveID(id) {
 		return manifest, errors.New("invalid archive id")
 	}
-	parent, err := environmentArchiveParent(workspacesRoot)
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(workspacesRoot, environmentArchiveDir)
+	}
+	parent, err := environmentArchiveParentAt(archiveRoot)
 	if err != nil {
 		return manifest, err
 	}
@@ -281,33 +340,25 @@ func ReadEnvironmentArchive(workspacesRoot, id string) (EnvironmentArchive, erro
 		return manifest, err
 	}
 	defer archive.Close()
-	data, err := readReviewArchiveReceipt(archive, "manifest.json")
-	if err != nil {
-		return manifest, err
-	}
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return manifest, err
-	}
-	if manifest.Version != 1 || manifest.ID != id || manifest.Owner.TaskID == "" || manifest.Owner.WorkspaceID == "" || !validArchivedRoot(filepath.FromSlash(manifest.RelativeRoot)) || !validEnvironmentArchiveID(manifest.PayloadSHA) || manifest.PayloadBytes <= 0 || manifest.LogicalBytes < 0 || manifest.EntryCount < 1 {
-		return manifest, errors.New("invalid environment archive manifest")
-	}
-	seen := make(map[string]bool)
-	for index, repository := range manifest.Repositories {
-		if !filepath.IsLocal(filepath.FromSlash(repository.Path)) || repository.RecoveryPath != fmt.Sprintf("git/%d", index) || seen[repository.Path] || (repository.ObjectFormat != "sha1" && repository.ObjectFormat != "sha256") {
-			return manifest, errors.New("invalid archived repository path")
-		}
-		seen[repository.Path] = true
-	}
-	return manifest, nil
+	return readEnvironmentArchiveFromRoot(archive, id)
 }
 
 // VerifyEnvironmentArchive checks compressed payload integrity and structure.
 func VerifyEnvironmentArchive(ctx context.Context, workspacesRoot, id string) error {
-	manifest, err := ReadEnvironmentArchive(workspacesRoot, id)
+	return VerifyEnvironmentArchiveAt(ctx, workspacesRoot, "", id)
+}
+
+// VerifyEnvironmentArchiveAt verifies an archive stored outside the workspace
+// root without changing the legacy default API.
+func VerifyEnvironmentArchiveAt(ctx context.Context, workspacesRoot, archiveRoot, id string) error {
+	manifest, err := ReadEnvironmentArchiveAt(workspacesRoot, archiveRoot, id)
 	if err != nil {
 		return err
 	}
-	parent, err := environmentArchiveParent(workspacesRoot)
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(workspacesRoot, environmentArchiveDir)
+	}
+	parent, err := environmentArchiveParentAt(archiveRoot)
 	if err != nil {
 		return err
 	}

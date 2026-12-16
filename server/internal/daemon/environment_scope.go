@@ -154,6 +154,10 @@ func (d *Daemon) runScopedEnvironmentMutation(ctx context.Context, scope environ
 		result := d.archiveEnvironmentOperation(ctx, path, selection.Revision, request.ID)
 		result.EnvironmentID = selection.EnvironmentID
 		return result, nil
+	case "direct_reclaim":
+		result := d.directReclaimEnvironmentOperation(ctx, path)
+		result.EnvironmentID = selection.EnvironmentID
+		return result, nil
 	case "cleanup", "discard":
 		reason := d.cleanupManagedWorktree(ctx, worktreeCleanup{path: path, discardChanges: request.Action == "discard"})
 		return map[string]any{"environment_id": selection.EnvironmentID, "reason": reason, "reclaimed": reason == ""}, nil

@@ -52,15 +52,15 @@ func (d *Daemon) restoreArchivedPriorWorkdir(ctx context.Context, task Task, loc
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	root, err := os.OpenRoot(d.cfg.WorkspacesRoot)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	archiveRoot, err := root.OpenRoot(".environment-archive")
+	archiveRootPath := d.environmentArchiveDir()
+	archiveInfo, err := os.Lstat(archiveRootPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	if err != nil || !archiveInfo.IsDir() || archiveInfo.Mode()&linkedDirModes != 0 {
+		return err
+	}
+	archiveRoot, err := os.OpenRoot(archiveRootPath)
 	if err != nil {
 		return err
 	}
@@ -74,10 +74,10 @@ func (d *Daemon) restoreArchivedPriorWorkdir(ctx context.Context, task Task, loc
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !entry.IsDir() || entry.Type()&linkedDirModes != 0 {
+		if !entry.IsDir() || entry.Type()&linkedDirModes != 0 || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		manifest, err := execenv.ReadEnvironmentArchive(d.cfg.WorkspacesRoot, entry.Name())
+		manifest, err := execenv.ReadEnvironmentArchiveAt(d.cfg.WorkspacesRoot, archiveRootPath, entry.Name())
 		if err != nil {
 			continue
 		}
@@ -100,7 +100,7 @@ func (d *Daemon) restoreArchivedPriorWorkdir(ctx context.Context, task Task, loc
 	if status.WorkspaceID != task.WorkspaceID || status.RuntimeID != task.RuntimeID || status.AgentID != task.AgentID || !isAgentTaskTerminal(status.Status) {
 		return errors.New("archived workline ownership changed")
 	}
-	if _, err := execenv.RestoreEnvironmentArchive(ctx, d.cfg.WorkspacesRoot, manifest.ID, d.cfg.Profile, d.cfg.ServerBaseURL); err != nil {
+	if _, err := execenv.RestoreEnvironmentArchiveAt(ctx, d.cfg.WorkspacesRoot, archiveRootPath, manifest.ID, d.cfg.Profile, d.cfg.ServerBaseURL); err != nil {
 		// Another continuation may publish first. It still has to pass the
 		// normal provenance and exclusive-writer checks below.
 		if _, statErr := os.Lstat(task.PriorWorkDir); statErr == nil {

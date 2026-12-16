@@ -58,7 +58,23 @@ func (d *Daemon) defaultEnvironmentPolicy() protocol.EnvironmentPolicy {
 		}
 		return int(value)
 	}
-	return protocol.EnvironmentPolicy{Enabled: true, ArchiveAfterHours: hours(d.cfg.EnvironmentArchiveTTL), CacheAfterHours: hours(d.cfg.GCArtifactTTL), PressureCacheAfterHours: 1, MaxIdleEnvironments: 100, MaxDirectoryBytes: 20 << 30, MinimumFreeBytes: 5 << 30}
+	minimumFree := d.cfg.EnvironmentMinimumFreeBytes
+	if minimumFree <= 0 {
+		minimumFree = 5 << 30
+	}
+	return protocol.EnvironmentPolicy{
+		Enabled:                  true,
+		ArchiveAfterHours:        hours(d.cfg.EnvironmentArchiveTTL),
+		CacheAfterHours:          hours(d.cfg.GCArtifactTTL),
+		PressureCacheAfterHours:  1,
+		MaxIdleEnvironments:      100,
+		MaxDirectoryBytes:        20 << 30,
+		MinimumFreeBytes:         minimumFree,
+		DirectReclaimRebuildable: d.cfg.EnvironmentRecycleDirectRebuildable,
+		ArchiveRetentionHours:    hours(d.cfg.EnvironmentArchiveRetention),
+		MaxArchiveBytes:          d.cfg.EnvironmentArchiveMaxBytes,
+		AllowExternalEviction:    d.cfg.EnvironmentArchiveAllowEviction,
+	}
 }
 
 func (d *Daemon) environmentPolicyDirectory() (*os.Root, error) {

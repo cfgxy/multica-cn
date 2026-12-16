@@ -76,6 +76,7 @@ func (d *Daemon) scanEnvironmentCapacity(ctx context.Context) {
 		if !policy.Enabled {
 			continue
 		}
+		d.enforceLocalArchiveLimits(ctx, group.scope, policy, d.environmentArchiveDir(), 0)
 		sort.Slice(group.rows, func(i, j int) bool { return group.rows[i].Path < group.rows[j].Path })
 		cacheHours := policy.CacheAfterHours
 		if pressure && policy.PressureCacheAfterHours < cacheHours {

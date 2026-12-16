@@ -373,6 +373,12 @@ func findLegacyIssueCheckout(ws, issueID string, params LocalWorktreeParams, git
 // RecycleIssueCheckouts uses the same registry lock as execution, then holds
 // the Issue reservation and (for adopted roots) the pre-registry lease.
 func RecycleIssueCheckouts(ctx context.Context, ws, profile, backend string, eligible func(GCMeta) bool, fence func(context.Context, string, string, string, bool) error, logger *slog.Logger) {
+	RecycleIssueCheckoutsAt(ctx, ws, "", profile, backend, eligible, fence, logger)
+}
+
+// RecycleIssueCheckoutsAt stores archives in archiveRoot (or the default
+// <ws>/.environment-archive when archiveRoot is empty).
+func RecycleIssueCheckoutsAt(ctx context.Context, ws, archiveRoot, profile, backend string, eligible func(GCMeta) bool, fence func(context.Context, string, string, string, bool) error, logger *slog.Logger) {
 	ws, err := filepath.EvalSymlinks(ws)
 	if err != nil {
 		return
@@ -395,13 +401,17 @@ func RecycleIssueCheckouts(ctx context.Context, ws, profile, backend string, eli
 			continue
 		}
 		record := filepath.Join(registry, name)
-		if err := recycleIssueCheckout(ctx, ws, record, profile, backend, eligible, fence); err != nil {
+		if err := recycleIssueCheckoutAt(ctx, ws, archiveRoot, record, profile, backend, eligible, fence); err != nil {
 			logger.Debug("Issue checkout recycling deferred", "error", err)
 		}
 	}
 }
 
 func recycleIssueCheckout(ctx context.Context, ws, record, profile, backend string, eligible func(GCMeta) bool, fence func(context.Context, string, string, string, bool) error) error {
+	return recycleIssueCheckoutAt(ctx, ws, "", record, profile, backend, eligible, fence)
+}
+
+func recycleIssueCheckoutAt(ctx context.Context, ws, archiveRoot, record, profile, backend string, eligible func(GCMeta) bool, fence func(context.Context, string, string, string, bool) error) error {
 	stableRoot := strings.TrimSuffix(record, ".json")
 	lock, err := openLockFile(stableRoot + ".lock")
 	if err != nil {
@@ -486,7 +496,7 @@ func recycleIssueCheckout(ctx context.Context, ws, record, profile, backend stri
 		return err
 	}
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(record+"\x00"+profile+"\x00"+backend+"\x00"+revision)))
-	if _, err := CaptureEnvironmentArchive(ctx, EnvironmentArchiveRequest{WorkspacesRoot: ws, EnvRoot: b.Root, ID: id, Revision: revision, Profile: profile, BackendURL: backend}); err != nil {
+	if _, err := CaptureEnvironmentArchive(ctx, EnvironmentArchiveRequest{WorkspacesRoot: ws, ArchiveRoot: archiveRoot, EnvRoot: b.Root, ID: id, Revision: revision, Profile: profile, BackendURL: backend}); err != nil {
 		return err
 	}
 	token := make([]byte, 32)
@@ -506,7 +516,7 @@ func recycleIssueCheckout(ctx context.Context, ws, record, profile, backend stri
 	if beginErr == nil {
 		reclaimErr = writeIssueCheckoutFile(record+".archive", []byte(id))
 		if reclaimErr == nil {
-			reclaimErr = ReclaimEnvironmentArchive(ctx, ws, id)
+			reclaimErr = ReclaimEnvironmentArchiveAt(ctx, ws, archiveRoot, id)
 		}
 	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
