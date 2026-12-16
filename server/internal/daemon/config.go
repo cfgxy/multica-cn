@@ -19,6 +19,8 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
+const environmentArchiveDirName = ".environment-archive"
+
 const (
 	DefaultServerURL         = "ws://localhost:8080/ws"
 	DefaultPollInterval      = 30 * time.Second
@@ -165,6 +167,10 @@ type Config struct {
 	IssueCheckoutReclaimEnabled bool                  // opt in to deleting archived Issue checkouts
 	EnvironmentArchiveEnabled   bool                  // preserve and archive idle environments before reclamation
 	EnvironmentArchiveTTL       time.Duration         // minimum idle terminal-run retention before automatic archival
+	EnvironmentArchiveDir       string                // durable archive directory (default: <WorkspacesRoot>/.environment-archive)
+	EnvironmentArchiveMaxBytes  int64                 // local archive quota; <=0 disables the quota
+	EnvironmentArchiveRetention time.Duration         // local archive retention window; <=0 disables age eviction
+	EnvironmentMinimumFreeBytes int64                 // low-water mark for archive peak-space checks
 	EnvironmentRecycleInterval  time.Duration         // parent-lifecycle scan interval
 	GCInterval                  time.Duration         // how often the GC loop runs (default: 2h)
 	GCTTL                       time.Duration         // clean dirs whose issue is done/cancelled and updated_at < now()-TTL (default: 24h)
@@ -641,8 +647,37 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if environmentArchiveTTL < 0 {
-		return Config{}, fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_TTL must not be negative")
+	environmentArchiveDir := strings.TrimSpace(os.Getenv("MULTICA_ENVIRONMENT_ARCHIVE_DIR"))
+	if environmentArchiveDir != "" {
+		if !filepath.IsAbs(environmentArchiveDir) {
+			return Config{}, fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_DIR must be absolute")
+		}
+		if info, err := os.Lstat(environmentArchiveDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return Config{}, fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_DIR must not be a symlink")
+		}
+	} else {
+		environmentArchiveDir = filepath.Join(workspacesRoot, environmentArchiveDirName)
+	}
+	environmentArchiveMaxBytes, err := int64FromEnv("MULTICA_ENVIRONMENT_ARCHIVE_MAX_BYTES", 0)
+	if err != nil || environmentArchiveMaxBytes < 0 {
+		if err != nil {
+			return Config{}, err
+		}
+		return Config{}, fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_MAX_BYTES must not be negative")
+	}
+	environmentArchiveRetention, err := durationFromEnv("MULTICA_ENVIRONMENT_ARCHIVE_RETENTION", 0)
+	if err != nil || environmentArchiveRetention < 0 {
+		if err != nil {
+			return Config{}, err
+		}
+		return Config{}, fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_RETENTION must not be negative")
+	}
+	environmentMinimumFreeBytes, err := int64FromEnv("MULTICA_ENVIRONMENT_MINIMUM_FREE_BYTES", 5<<30)
+	if err != nil || environmentMinimumFreeBytes < 0 {
+		if err != nil {
+			return Config{}, err
+		}
+		return Config{}, fmt.Errorf("MULTICA_ENVIRONMENT_MINIMUM_FREE_BYTES must not be negative")
 	}
 	environmentRecycleInterval, err := durationFromEnv("MULTICA_ENVIRONMENT_RECYCLE_INTERVAL", 5*time.Minute)
 	if err != nil {
@@ -741,6 +776,10 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		GCCompletedTaskTTL:              gcCompletedTaskTTL,
 		IssueCheckoutReclaimEnabled:     boolFromEnv("MULTICA_ISSUE_CHECKOUT_RECLAIM_ENABLED", false),
 		EnvironmentArchiveEnabled:       boolFromEnv("MULTICA_ENVIRONMENT_ARCHIVE_ENABLED", true),
+		EnvironmentArchiveDir:           environmentArchiveDir,
+		EnvironmentArchiveMaxBytes:      environmentArchiveMaxBytes,
+		EnvironmentArchiveRetention:     environmentArchiveRetention,
+		EnvironmentMinimumFreeBytes:     environmentMinimumFreeBytes,
 		EnvironmentArchiveTTL:           environmentArchiveTTL,
 		EnvironmentRecycleInterval:      environmentRecycleInterval,
 		GCOrphanTTL:                     gcOrphanTTL,

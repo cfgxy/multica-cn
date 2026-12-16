@@ -37,6 +37,9 @@ type EnvironmentPolicy struct {
 	MaxIdleEnvironments     int   `json:"max_idle_environments"`
 	MaxDirectoryBytes       int64 `json:"max_directory_bytes"`
 	MinimumFreeBytes        int64 `json:"minimum_free_bytes"`
+	ArchiveRetentionHours   int   `json:"archive_retention_hours,omitempty"`
+	MaxArchiveBytes         int64 `json:"max_archive_bytes,omitempty"`
+	AllowExternalEviction   bool  `json:"allow_external_eviction,omitempty"`
 }
 
 func (p EnvironmentPolicy) Validate() error {

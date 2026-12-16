@@ -22,7 +22,16 @@ type archivedDirectoryMode struct {
 // RestoreEnvironmentArchive reconstructs into a private staging directory, then
 // publishes without replacing any existing environment, including an empty one.
 func RestoreEnvironmentArchive(ctx context.Context, workspacesRoot, id, profile, backendURL string) (EnvironmentArchive, error) {
-	manifest, err := ReadEnvironmentArchive(workspacesRoot, id)
+	return RestoreEnvironmentArchiveAt(ctx, workspacesRoot, "", id, profile, backendURL)
+}
+
+// RestoreEnvironmentArchiveAt keeps restore staging on the workspaces volume.
+// This avoids EXDEV when the durable archive directory is on another volume.
+func RestoreEnvironmentArchiveAt(ctx context.Context, workspacesRoot, archiveRoot, id, profile, backendURL string) (EnvironmentArchive, error) {
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(workspacesRoot, environmentArchiveDir)
+	}
+	manifest, err := ReadEnvironmentArchiveAt(workspacesRoot, archiveRoot, id)
 	if err != nil {
 		return manifest, err
 	}
@@ -37,7 +46,7 @@ func RestoreEnvironmentArchive(ctx context.Context, workspacesRoot, id, profile,
 	if _, err := workspace.Lstat(filepath.FromSlash(manifest.RelativeRoot)); !errors.Is(err, os.ErrNotExist) {
 		return manifest, errors.New("restore destination already exists or is unavailable")
 	}
-	parent, err := environmentArchiveParent(workspacesRoot)
+	parent, err := environmentArchiveParentAt(archiveRoot)
 	if err != nil {
 		return manifest, err
 	}
@@ -51,17 +60,17 @@ func RestoreEnvironmentArchive(ctx context.Context, workspacesRoot, id, profile,
 		return manifest, err
 	}
 	stagingName := ".restore-" + rand.Text()
-	staging, err := openReviewArchiveChild(parent, stagingName)
+	staging, err := openReviewArchiveChild(workspace, stagingName)
 	if err != nil {
 		return manifest, err
 	}
 	defer staging.Close()
-	defer parent.RemoveAll(stagingName)
+	defer workspace.RemoveAll(stagingName)
 	modes, err := extractEnvironmentArchive(ctx, archive, staging)
 	if err != nil {
 		return manifest, err
 	}
-	stagingPath := filepath.Join(workspacesRoot, environmentArchiveDir, stagingName)
+	stagingPath := filepath.Join(workspacesRoot, stagingName)
 	environmentPath := filepath.Join(stagingPath, "environment")
 	for _, repository := range manifest.Repositories {
 		if err := restoreGitRepository(ctx, environmentPath, filepath.Join(stagingPath, filepath.FromSlash(repository.RecoveryPath)), repository); err != nil {

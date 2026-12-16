@@ -29,16 +29,20 @@ type worktreeArchiveRequest struct {
 }
 
 type worktreeArchiveResult struct {
-	EnvironmentID string `json:"environment_id"`
-	WorkspaceID   string `json:"workspace_id"`
-	TaskID        string `json:"task_id"`
-	Revision      string `json:"revision"`
-	ArchiveID     string `json:"archive_id"`
-	Reason        string `json:"reason"`
-	OriginalBytes int64  `json:"original_bytes"`
-	ArchiveBytes  int64  `json:"archive_bytes"`
-	Reclaimed     bool   `json:"reclaimed"`
-	Restored      bool   `json:"restored"`
+	EnvironmentID          string  `json:"environment_id"`
+	WorkspaceID            string  `json:"workspace_id"`
+	TaskID                 string  `json:"task_id"`
+	Revision               string  `json:"revision"`
+	ArchiveID              string  `json:"archive_id"`
+	Reason                 string  `json:"reason"`
+	OriginalBytes          int64   `json:"original_bytes"`
+	ArchiveBytes           int64   `json:"archive_bytes"`
+	EstimatedRequiredBytes int64   `json:"estimated_required_bytes,omitempty"`
+	FreeBytesBefore        *uint64 `json:"free_bytes_before,omitempty"`
+	FreeBytesAfter         *uint64 `json:"free_bytes_after,omitempty"`
+	NetFreedBytes          int64   `json:"net_freed_bytes,omitempty"`
+	Reclaimed              bool    `json:"reclaimed"`
+	Restored               bool    `json:"restored"`
 }
 
 type worktreeArchiveSummary struct {
@@ -146,13 +150,6 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 		result.Reason = "preview_changed"
 		return result
 	}
-	if free, err := environmentFreeBytes(d.cfg.WorkspacesRoot); err != nil {
-		result.Reason = "disk_space_unavailable"
-		return result
-	} else if free != nil && *free < 64<<20 {
-		result.Reason = "insufficient_archive_space"
-		return result
-	}
 	result.ArchiveID = archiveOperationID(d.cfg.Profile, owner.WorkspaceID, result.EnvironmentID, revision, operationID)
 	caches, _, err := d.scanWorktreeCaches(ctx, path)
 	if err != nil {
@@ -163,8 +160,34 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 	for _, cache := range caches {
 		excluded = append(excluded, filepath.FromSlash(cache.Path))
 	}
+	archiveRoot := d.cfg.EnvironmentArchiveDir
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(d.cfg.WorkspacesRoot, environmentArchiveDirName)
+	}
+	freeBefore, err := environmentFreeBytes(archiveRoot)
+	if err != nil {
+		result.Reason = "disk_space_unavailable"
+		return result
+	}
+	result.FreeBytesBefore = freeBefore
+	// Capture writes a compressed payload, Git recovery data and a temporary
+	// verification checkout. This conservative bound keeps the low-water mark
+	// intact even before the final payload size is known.
+	result.EstimatedRequiredBytes = result.OriginalBytes + 64<<20
+	minimumFree := d.cfg.EnvironmentMinimumFreeBytes
+	if minimumFree <= 0 {
+		minimumFree = 5 << 30
+	}
+	if freeBefore != nil && *freeBefore < uint64(result.EstimatedRequiredBytes)+uint64(minimumFree) {
+		result.Reason = "insufficient_archive_space"
+		return result
+	}
+	if d.cfg.EnvironmentArchiveMaxBytes > 0 && dirSize(archiveRoot)+result.EstimatedRequiredBytes > d.cfg.EnvironmentArchiveMaxBytes {
+		result.Reason = "archive_quota_exceeded"
+		return result
+	}
 	manifest, err := execenv.CaptureEnvironmentArchive(ctx, execenv.EnvironmentArchiveRequest{
-		WorkspacesRoot: d.cfg.WorkspacesRoot, EnvRoot: path, Profile: d.cfg.Profile, BackendURL: d.cfg.ServerBaseURL,
+		WorkspacesRoot: d.cfg.WorkspacesRoot, ArchiveRoot: archiveRoot, EnvRoot: path, Profile: d.cfg.Profile, BackendURL: d.cfg.ServerBaseURL,
 		ID: result.ArchiveID, Revision: revision, ExcludedCaches: excluded,
 	})
 	if err != nil {
@@ -172,6 +195,8 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 		return result
 	}
 	result.ArchiveBytes = manifest.PayloadBytes
+	freeAfter, _ := environmentFreeBytes(archiveRoot)
+	result.FreeBytesAfter = freeAfter
 	status, err := d.environmentTaskGCStatus(ctx, path, owner, nil)
 	if err != nil || !isAgentTaskTerminal(status.Status) {
 		result.Reason = "active"
@@ -192,18 +217,34 @@ func (d *Daemon) archiveEnvironmentOperation(ctx context.Context, path, revision
 			return result
 		}
 	}
-	if err := execenv.ReclaimEnvironmentArchive(ctx, d.cfg.WorkspacesRoot, result.ArchiveID); err != nil {
+	if filepath.Clean(archiveRoot) == filepath.Join(filepath.Clean(d.cfg.WorkspacesRoot), environmentArchiveDirName) && result.ArchiveBytes >= result.OriginalBytes {
+		_ = execenv.RemoveEnvironmentArchive(d.cfg.WorkspacesRoot, archiveRoot, result.ArchiveID)
+		result.Reason = "archive_would_not_net_free"
+		return result
+	}
+	if err := execenv.ReclaimEnvironmentArchiveAt(ctx, d.cfg.WorkspacesRoot, archiveRoot, result.ArchiveID); err != nil {
 		d.logger.Warn("archive reclamation retained recovery data", "task_id", owner.TaskID, "error", err)
 		result.Reason = "reclaim_failed"
 		return result
 	}
 	result.Reclaimed = true
+	result.FreeBytesAfter, _ = environmentFreeBytes(archiveRoot)
+	if result.FreeBytesAfter != nil {
+		result.NetFreedBytes = int64(*result.FreeBytesAfter)
+		if result.FreeBytesBefore != nil {
+			result.NetFreedBytes -= int64(*result.FreeBytesBefore)
+		}
+	}
 	return result
 }
 
 func (d *Daemon) restoreEnvironmentOperation(ctx context.Context, id, workspaceID string) worktreeArchiveResult {
 	result := worktreeArchiveResult{ArchiveID: id}
-	manifest, err := execenv.ReadEnvironmentArchive(d.cfg.WorkspacesRoot, id)
+	archiveRoot := d.cfg.EnvironmentArchiveDir
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(d.cfg.WorkspacesRoot, environmentArchiveDirName)
+	}
+	manifest, err := execenv.ReadEnvironmentArchiveAt(d.cfg.WorkspacesRoot, archiveRoot, id)
 	if err != nil || manifest.Profile != d.cfg.Profile || manifest.BackendURL != d.cfg.ServerBaseURL || (workspaceID != "" && workspaceID != manifest.Owner.WorkspaceID) {
 		result.Reason = "unowned"
 		return result
@@ -238,7 +279,7 @@ func (d *Daemon) restoreEnvironmentOperation(ctx context.Context, id, workspaceI
 		result.Reason = "existing_environment"
 		return result
 	}
-	if _, err := execenv.RestoreEnvironmentArchive(ctx, d.cfg.WorkspacesRoot, id, d.cfg.Profile, d.cfg.ServerBaseURL); err != nil {
+	if _, err := execenv.RestoreEnvironmentArchiveAt(ctx, d.cfg.WorkspacesRoot, archiveRoot, id, d.cfg.Profile, d.cfg.ServerBaseURL); err != nil {
 		result.Reason = "restore_failed"
 		return result
 	}
@@ -248,24 +289,18 @@ func (d *Daemon) restoreEnvironmentOperation(ctx context.Context, id, workspaceI
 
 func (d *Daemon) listEnvironmentArchives(ctx context.Context, workspaceID string) ([]worktreeArchiveSummary, error) {
 	rows := []worktreeArchiveSummary{}
-	root, err := os.OpenRoot(d.cfg.WorkspacesRoot)
-	if err != nil {
-		return nil, err
+	archiveRoot := d.cfg.EnvironmentArchiveDir
+	if archiveRoot == "" {
+		archiveRoot = filepath.Join(d.cfg.WorkspacesRoot, environmentArchiveDirName)
 	}
-	defer root.Close()
-	info, err := root.Lstat(".environment-archive")
+	info, err := os.Lstat(archiveRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return rows, nil
 	}
 	if err != nil || !info.IsDir() || info.Mode()&linkedDirModes != 0 {
 		return nil, errors.New("archive inventory unavailable")
 	}
-	parent, err := root.OpenRoot(".environment-archive")
-	if err != nil {
-		return nil, err
-	}
-	defer parent.Close()
-	entries, err := os.ReadDir(parent.Name())
+	entries, err := os.ReadDir(archiveRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +311,7 @@ func (d *Daemon) listEnvironmentArchives(ctx context.Context, workspaceID string
 		if !entry.IsDir() || entry.Type()&linkedDirModes != 0 || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		manifest, err := execenv.ReadEnvironmentArchive(d.cfg.WorkspacesRoot, entry.Name())
+		manifest, err := execenv.ReadEnvironmentArchiveAt(d.cfg.WorkspacesRoot, archiveRoot, entry.Name())
 		if err != nil {
 			continue
 		}
@@ -291,7 +326,7 @@ func (d *Daemon) listEnvironmentArchives(ctx context.Context, workspaceID string
 			row.ProjectID, row.ProjectName, row.SquadID, row.SquadName = meta.ProjectID, meta.ProjectName, meta.SquadID, meta.SquadName
 			row.Kind = string(meta.Kind)
 		}
-		if _, err := root.Lstat(filepath.FromSlash(manifest.RelativeRoot)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(d.cfg.WorkspacesRoot, filepath.FromSlash(manifest.RelativeRoot))); !errors.Is(err, os.ErrNotExist) {
 			row.RestoreReason = "existing_environment"
 		}
 		rows = append(rows, row)

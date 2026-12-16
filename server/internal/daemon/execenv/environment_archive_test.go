@@ -79,6 +79,9 @@ func TestEnvironmentArchiveRoundTripGitStates(t *testing.T) {
 			if _, err := CaptureEnvironmentArchive(t.Context(), EnvironmentArchiveRequest{WorkspacesRoot: workspace, EnvRoot: root, ID: id, Revision: revision}); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := os.Lstat(filepath.Join(workspace, environmentArchiveDir, id, "verify")); !os.IsNotExist(err) {
+				t.Fatalf("published archive retained verification checkout: %v", err)
+			}
 			if err := os.RemoveAll(root); err != nil {
 				t.Fatal(err)
 			}
