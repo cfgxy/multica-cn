@@ -51,6 +51,10 @@ type EnvironmentArchive struct {
 	ExcludedCaches []string                `json:"excluded_caches"`
 }
 
+var removeArchiveVerify = func(staging *os.Root, rel string) error {
+	return staging.RemoveAll(rel)
+}
+
 func validEnvironmentArchiveID(id string) bool {
 	if len(id) != 64 {
 		return false
@@ -67,6 +71,9 @@ func environmentArchiveParentAt(archiveRoot string) (*os.Root, error) {
 	info, err := os.Lstat(archiveRoot)
 	if err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("environment archive root is a symlink")
+	}
+	if err == nil && !info.IsDir() {
+		return nil, errors.New("environment archive root is not a directory")
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -250,7 +257,7 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 		// Verification is a peak-space operation only. Remove its checkout as
 		// soon as fsck succeeds so it can never become part of the published
 		// archive (and so a failed later step does not leave a second copy).
-		if err := staging.RemoveAll(filepath.Join("verify", fmt.Sprint(number))); err != nil {
+		if err := removeArchiveVerify(staging, filepath.Join("verify", fmt.Sprint(number))); err != nil {
 			return manifest, fmt.Errorf("remove archive verification checkout: %w", err)
 		}
 		if _, err := staging.Lstat(filepath.Join("verify", fmt.Sprint(number))); !errors.Is(err, os.ErrNotExist) {
@@ -261,7 +268,7 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 		}
 		manifest.Repositories = append(manifest.Repositories, repository)
 	}
-	if err := staging.RemoveAll("verify"); err != nil {
+	if err := removeArchiveVerify(staging, "verify"); err != nil {
 		return manifest, fmt.Errorf("remove archive verification directory: %w", err)
 	}
 	if _, err := staging.Lstat("verify"); !errors.Is(err, os.ErrNotExist) {
@@ -286,6 +293,12 @@ func CaptureEnvironmentArchive(ctx context.Context, request EnvironmentArchiveRe
 	}
 	if err := verifyEnvironmentArchiveRoot(ctx, staging, manifest); err != nil {
 		return manifest, err
+	}
+	if _, err := staging.Lstat("verify"); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return manifest, errors.New("refusing to publish archive containing verification directory")
+		}
+		return manifest, fmt.Errorf("check archive verification directory before publish: %w", err)
 	}
 	if err := renameArchiveDirectoryNoReplace(parent, stagingName, parent, request.ID); err != nil {
 		return manifest, err

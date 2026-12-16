@@ -40,4 +40,25 @@ func TestEnvironmentPolicyCommandsRequireBoundedExclusiveInput(t *testing.T) {
 	if policy.Validate() == nil {
 		t.Fatal("negative disk threshold accepted")
 	}
+	policy.MinimumFreeBytes = 5 << 30
+	policy.MaxArchiveBytes = -1
+	if policy.Validate() == nil {
+		t.Fatal("negative max archive bytes accepted")
+	}
+	policy.MaxArchiveBytes = 0
+	policy.ArchiveRetentionHours = -1
+	if policy.Validate() == nil {
+		t.Fatal("negative archive retention accepted")
+	}
+	direct := EnvironmentCommand{
+		Action: "operation_start",
+		Operation: &EnvironmentOperationRequest{
+			ID:         strings.Repeat("a", 64),
+			Action:     "direct_reclaim",
+			Selections: []EnvironmentSelection{{EnvironmentID: strings.Repeat("b", 64)}},
+		},
+	}
+	if err := direct.Validate(); err != nil {
+		t.Fatalf("direct_reclaim should validate without revision: %v", err)
+	}
 }

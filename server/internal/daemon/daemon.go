@@ -583,6 +583,8 @@ type Daemon struct {
 	environmentOperationsStopped bool
 	environmentPolicyMu          sync.Mutex
 	environmentPolicyScans       map[string]protocol.EnvironmentPolicyStatus
+	environmentFreeBytesFn       func(string) (*uint64, error)
+	environmentSameFSFn          func(string, string) (bool, error)
 	// restartMu guards restartBinary. Two goroutines can reach triggerRestart —
 	// the server-triggered handleUpdate and the autoUpdateLoop — and
 	// trySelfReload reads RestartBinary() from the latter to avoid racing the

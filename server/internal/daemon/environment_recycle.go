@@ -140,10 +140,6 @@ func (d *Daemon) scheduleAutomaticEnvironmentRecycle(ctx context.Context, path s
 	if preview.Reason != "" || preview.EnvironmentID == "" || preview.Revision == "" {
 		return false
 	}
-	// A failed attempt may be retried next hour with its old receipt retained.
-	// Within the same window repeated GC scans and completion callbacks dedupe.
-	digest := sha256.Sum256([]byte("automatic-archive\x00" + preview.EnvironmentID + "\x00" + preview.Revision + "\x00" + time.Now().UTC().Truncate(time.Hour).Format(time.RFC3339)))
-	operation := protocol.EnvironmentOperationRequest{ID: hex.EncodeToString(digest[:]), Action: "archive", Selections: []protocol.EnvironmentSelection{{EnvironmentID: preview.EnvironmentID, Revision: preview.Revision}}}
 	owner, err := d.gcTaskDirOwner(path)
 	if err != nil {
 		return false
@@ -152,7 +148,21 @@ func (d *Daemon) scheduleAutomaticEnvironmentRecycle(ctx context.Context, path s
 	if err != nil || status.WorkspaceID != "" && status.WorkspaceID != preview.WorkspaceID {
 		return false
 	}
-	started, err := d.startEnvironmentOperation(environmentOperationScope{WorkspaceID: preview.WorkspaceID, RuntimeID: status.RuntimeID, Automatic: true}, operation)
+	scope := environmentOperationScope{WorkspaceID: preview.WorkspaceID, RuntimeID: status.RuntimeID, Automatic: true}
+	policy, policyErr := d.loadEnvironmentPolicy(scope)
+	action := "archive"
+	selection := protocol.EnvironmentSelection{EnvironmentID: preview.EnvironmentID, Revision: preview.Revision}
+	if policyErr == nil && policy.DirectReclaimRebuildable {
+		if class := classifyEnvironmentReclaimability(ctx, path, d.cfg.WorkspacesRoot); class.Rebuildable {
+			action = "direct_reclaim"
+			selection.Revision = ""
+		}
+	}
+	// A failed attempt may be retried next hour with its old receipt retained.
+	// Within the same window repeated GC scans and completion callbacks dedupe.
+	digest := sha256.Sum256([]byte("automatic-" + action + "\x00" + preview.EnvironmentID + "\x00" + preview.Revision + "\x00" + time.Now().UTC().Truncate(time.Hour).Format(time.RFC3339)))
+	operation := protocol.EnvironmentOperationRequest{ID: hex.EncodeToString(digest[:]), Action: action, Selections: []protocol.EnvironmentSelection{selection}}
+	started, err := d.startEnvironmentOperation(scope, operation)
 	if err != nil {
 		d.logger.Warn("automatic environment recycling could not start", "task_id", preview.TaskID, "error", err)
 		return false

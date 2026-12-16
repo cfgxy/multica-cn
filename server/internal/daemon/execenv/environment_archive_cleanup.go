@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -24,12 +25,16 @@ type ArchiveVerifyCleanupAction struct {
 
 // ArchiveVerifyCleanupReport is the bounded result of an old-format cleanup.
 type ArchiveVerifyCleanupReport struct {
-	ArchiveRoot string                       `json:"archive_root"`
-	DryRun      bool                         `json:"dry_run"`
-	Actions     []ArchiveVerifyCleanupAction `json:"actions"`
-	Scanned     int                          `json:"scanned"`
-	Cleaned     int                          `json:"cleaned"`
-	Bytes       int64                        `json:"bytes"`
+	ArchiveRoot      string                       `json:"archive_root"`
+	DryRun           bool                         `json:"dry_run"`
+	Actions          []ArchiveVerifyCleanupAction `json:"actions"`
+	Scanned          int                          `json:"scanned"`
+	Cleaned          int                          `json:"cleaned"`
+	Unchanged        int                          `json:"unchanged"`
+	Skipped          int                          `json:"skipped"`
+	Failed           int                          `json:"failed"`
+	ReclaimableBytes int64                        `json:"reclaimable_bytes"`
+	Bytes            int64                        `json:"bytes"`
 }
 
 // CleanupEnvironmentArchiveVerify removes only the temporary verify subtree
@@ -62,12 +67,28 @@ func CleanupEnvironmentArchiveVerify(ctx context.Context, archiveRoot string, dr
 	if err != nil {
 		return report, err
 	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
 		name := entry.Name()
+		if strings.HasPrefix(name, ".pending-") || strings.HasPrefix(name, ".restore-") {
+			report.Skipped++
+			report.Actions = append(report.Actions, ArchiveVerifyCleanupAction{
+				ArchiveID: name,
+				Action:    "skipped",
+				Reason:    "transient_staging_directory",
+			})
+			continue
+		}
 		if strings.HasPrefix(name, ".") || !validEnvironmentArchiveID(name) {
+			report.Skipped++
+			report.Actions = append(report.Actions, ArchiveVerifyCleanupAction{
+				ArchiveID: name,
+				Action:    "skipped",
+				Reason:    "non_archive_entry",
+			})
 			continue
 		}
 		report.Scanned++
@@ -75,17 +96,20 @@ func CleanupEnvironmentArchiveVerify(ctx context.Context, archiveRoot string, dr
 		entryInfo, err := root.Lstat(name)
 		if err != nil {
 			action.Action, action.Reason = "skipped", "archive entry unavailable"
+			report.Skipped++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
 		if !entryInfo.IsDir() || entryInfo.Mode()&os.ModeSymlink != 0 {
 			action.Action, action.Reason = "skipped", "archive entry is a symlink or not a directory"
+			report.Skipped++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
 		archive, err := root.OpenRoot(name)
 		if err != nil {
 			action.Action, action.Reason = "skipped", "archive entry cannot be opened"
+			report.Skipped++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
@@ -93,9 +117,13 @@ func CleanupEnvironmentArchiveVerify(ctx context.Context, archiveRoot string, dr
 		if err == nil {
 			err = verifyEnvironmentArchiveRoot(ctx, archive, manifest)
 		}
+		if err == nil {
+			err = verifyArchiveGitRecoveryStructure(archive, manifest)
+		}
 		if err != nil {
 			action.Action, action.Reason = "skipped", "archive failed structural verification: "+err.Error()
 			archive.Close()
+			report.Skipped++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
@@ -103,28 +131,34 @@ func CleanupEnvironmentArchiveVerify(ctx context.Context, archiveRoot string, dr
 		if errors.Is(verifyErr, os.ErrNotExist) {
 			action.Action, action.Reason = "unchanged", "verify directory is absent"
 			archive.Close()
+			report.Unchanged++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
 		if verifyErr != nil {
 			action.Action, action.Reason = "skipped", "verify entry cannot be inspected"
 			archive.Close()
+			report.Skipped++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
 		if verifyInfo.Mode()&os.ModeSymlink != 0 || !verifyInfo.IsDir() {
 			action.Action, action.Reason = "skipped", "verify entry is a symlink or not a directory"
 			archive.Close()
+			report.Skipped++
 			report.Actions = append(report.Actions, action)
 			continue
 		}
 		action.Bytes = archiveTreeSize(archive, "verify")
+		report.ReclaimableBytes += action.Bytes
 		if dryRun {
 			action.Action, action.Reason = "would_remove", "validated legacy verify directory"
 		} else if err := archive.RemoveAll("verify"); err != nil {
 			action.Action, action.Reason = "failed", fmt.Sprintf("remove verify directory: %v", err)
+			report.Failed++
 		} else if _, err := archive.Lstat("verify"); !errors.Is(err, os.ErrNotExist) {
 			action.Action, action.Reason = "failed", "verify directory remains after removal"
+			report.Failed++
 		} else {
 			action.Action, action.Reason = "removed", "validated legacy verify directory"
 			report.Cleaned++
@@ -134,6 +168,28 @@ func CleanupEnvironmentArchiveVerify(ctx context.Context, archiveRoot string, dr
 		report.Actions = append(report.Actions, action)
 	}
 	return report, nil
+}
+
+func verifyArchiveGitRecoveryStructure(archive *os.Root, manifest EnvironmentArchive) error {
+	if len(manifest.Repositories) == 0 {
+		return nil
+	}
+	gitInfo, err := archive.Lstat("git")
+	if err != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("missing git recovery directory")
+	}
+	for _, repository := range manifest.Repositories {
+		recoveryRel := filepath.FromSlash(repository.RecoveryPath)
+		repoInfo, err := archive.Lstat(recoveryRel)
+		if err != nil || !repoInfo.IsDir() || repoInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("missing recovery directory %s", repository.RecoveryPath)
+		}
+		packInfo, err := archive.Lstat(filepath.Join(recoveryRel, "objects.pack"))
+		if err != nil || !packInfo.Mode().IsRegular() {
+			return fmt.Errorf("missing pack file in %s", repository.RecoveryPath)
+		}
+	}
+	return nil
 }
 
 // RemoveEnvironmentArchive removes one validated archive directory. It is

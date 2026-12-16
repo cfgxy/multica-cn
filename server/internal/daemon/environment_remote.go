@@ -40,8 +40,9 @@ func (d *Daemon) executeEnvironmentCommand(ctx context.Context, scope environmen
 			return rows, nil
 		}
 		filtered := []worktreeArchiveSummary{}
+		archiveRoot := d.environmentArchiveDir()
 		for _, row := range rows {
-			manifest, err := execenv.ReadEnvironmentArchive(d.cfg.WorkspacesRoot, row.ArchiveID)
+			manifest, err := execenv.ReadEnvironmentArchiveAt(d.cfg.WorkspacesRoot, archiveRoot, row.ArchiveID)
 			if err != nil {
 				continue
 			}

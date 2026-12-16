@@ -30,16 +30,17 @@ type EnvironmentCommand struct {
 }
 
 type EnvironmentPolicy struct {
-	Enabled                 bool  `json:"enabled"`
-	ArchiveAfterHours       int   `json:"archive_after_hours"`
-	CacheAfterHours         int   `json:"cache_after_hours"`
-	PressureCacheAfterHours int   `json:"pressure_cache_after_hours"`
-	MaxIdleEnvironments     int   `json:"max_idle_environments"`
-	MaxDirectoryBytes       int64 `json:"max_directory_bytes"`
-	MinimumFreeBytes        int64 `json:"minimum_free_bytes"`
-	ArchiveRetentionHours   int   `json:"archive_retention_hours,omitempty"`
-	MaxArchiveBytes         int64 `json:"max_archive_bytes,omitempty"`
-	AllowExternalEviction   bool  `json:"allow_external_eviction,omitempty"`
+	Enabled                  bool  `json:"enabled"`
+	ArchiveAfterHours        int   `json:"archive_after_hours"`
+	CacheAfterHours          int   `json:"cache_after_hours"`
+	PressureCacheAfterHours  int   `json:"pressure_cache_after_hours"`
+	MaxIdleEnvironments      int   `json:"max_idle_environments"`
+	MaxDirectoryBytes        int64 `json:"max_directory_bytes"`
+	MinimumFreeBytes         int64 `json:"minimum_free_bytes"`
+	DirectReclaimRebuildable bool  `json:"direct_reclaim_rebuildable,omitempty"`
+	ArchiveRetentionHours    int   `json:"archive_retention_hours,omitempty"`
+	MaxArchiveBytes          int64 `json:"max_archive_bytes,omitempty"`
+	AllowExternalEviction    bool  `json:"allow_external_eviction,omitempty"`
 }
 
 func (p EnvironmentPolicy) Validate() error {
@@ -48,7 +49,8 @@ func (p EnvironmentPolicy) Validate() error {
 	}
 	if p.ArchiveAfterHours < 0 || p.ArchiveAfterHours > 87600 || p.CacheAfterHours < 0 || p.CacheAfterHours > 87600 ||
 		p.PressureCacheAfterHours < 0 || p.PressureCacheAfterHours > 87600 || p.MaxIdleEnvironments < 0 || p.MaxIdleEnvironments > 100000 ||
-		p.MaxDirectoryBytes < 0 || p.MaxDirectoryBytes > 1<<50 || p.MinimumFreeBytes < 0 || p.MinimumFreeBytes > 1<<50 {
+		p.MaxDirectoryBytes < 0 || p.MaxDirectoryBytes > 1<<50 || p.MinimumFreeBytes < 0 || p.MinimumFreeBytes > 1<<50 ||
+		p.ArchiveRetentionHours < 0 || p.ArchiveRetentionHours > 87600 || p.MaxArchiveBytes < 0 || p.MaxArchiveBytes > 1<<50 {
 		return errors.New("environment policy values outside supported range")
 	}
 	return nil
@@ -135,7 +137,7 @@ func (request EnvironmentOperationRequest) Validate() error {
 		return errors.New("environment selections required")
 	}
 	switch request.Action {
-	case "clean_cache", "archive", "cleanup", "discard":
+	case "clean_cache", "archive", "cleanup", "discard", "direct_reclaim":
 	default:
 		return errors.New("unknown environment operation")
 	}

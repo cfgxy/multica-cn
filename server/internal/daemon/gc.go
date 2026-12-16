@@ -90,7 +90,7 @@ func (d *Daemon) recycleStableIssueCheckouts(ctx context.Context) {
 	if d.client == nil {
 		return
 	}
-	execenv.RecycleIssueCheckouts(ctx, d.cfg.WorkspacesRoot, d.cfg.Profile, d.cfg.ServerBaseURL, func(meta execenv.GCMeta) bool {
+	execenv.RecycleIssueCheckoutsAt(ctx, d.cfg.WorkspacesRoot, d.environmentArchiveDir(), d.cfg.Profile, d.cfg.ServerBaseURL, func(meta execenv.GCMeta) bool {
 		if !d.cfg.IssueCheckoutReclaimEnabled || !d.cfg.EnvironmentRecycleEnabled || !d.cfg.EnvironmentArchiveEnabled || !d.cfg.GCEnabled || d.cfg.KeepEnvAfterTask || meta.RuntimeID == "" || meta.CompletedAt.IsZero() || d.client.knowledgeToken(meta.WorkspaceID) == "" {
 			return false
 		}

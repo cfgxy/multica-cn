@@ -2,6 +2,7 @@ package execenv
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,6 +59,16 @@ func TestEnvironmentArchiveRoundTripGitStates(t *testing.T) {
 					gitRun(t, repo, "checkout", "-b", "unpublished")
 					gitRun(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "unpublished")
 					gitRun(t, repo, "checkout", "main")
+					if err := os.WriteFile(filepath.Join(repo, "staged.txt"), []byte("staged\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					gitRun(t, repo, "add", "staged.txt")
+					if err := os.WriteFile(filepath.Join(repo, "staged.txt"), []byte("unstaged\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("untracked\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			before := gitRun(t, repo, "status", "--porcelain", "--untracked-files=all")
@@ -81,6 +92,11 @@ func TestEnvironmentArchiveRoundTripGitStates(t *testing.T) {
 			}
 			if _, err := os.Lstat(filepath.Join(workspace, environmentArchiveDir, id, "verify")); !os.IsNotExist(err) {
 				t.Fatalf("published archive retained verification checkout: %v", err)
+			}
+			for _, required := range []string{"manifest.json", "environment.tar.gz", "git"} {
+				if _, err := os.Lstat(filepath.Join(workspace, environmentArchiveDir, id, required)); err != nil {
+					t.Fatalf("published archive missing %s: %v", required, err)
+				}
 			}
 			if err := os.RemoveAll(root); err != nil {
 				t.Fatal(err)
@@ -270,5 +286,129 @@ func TestEnvironmentArchiveRejectsChangedRevisionAndCancellation(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "result")); err != nil || string(data) != "new work" {
 		t.Fatalf("source changed on failure: %q %v", data, err)
+	}
+}
+
+func TestCaptureEnvironmentArchiveRefusesPublishWhenVerifyRemovalFails(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	origRemove := removeArchiveVerify
+	t.Cleanup(func() { removeArchiveVerify = origRemove })
+
+	for _, tc := range []struct {
+		name string
+		hook func(staging *os.Root, rel string) error
+	}{
+		{
+			name: "error_on_remove",
+			hook: func(_ *os.Root, _ string) error {
+				return errors.New("simulated verify remove failure")
+			},
+		},
+		{
+			name: "silent_noop_leaves_verify",
+			hook: func(_ *os.Root, _ string) error {
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			root := filepath.Join(workspace, "ws", "task")
+			if err := os.MkdirAll(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeEnvRootOwner(root, "workspace", "task"); err != nil {
+				t.Fatal(err)
+			}
+			repo := filepath.Join(root, "workdir")
+			source := newTestRepo(t)
+			gitRun(t, source, "clone", "--no-hardlinks", source, repo)
+			revision, err := EnvironmentArchiveRevision(t.Context(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := strings.Repeat("e", 64)
+			removeArchiveVerify = tc.hook
+			if _, err := CaptureEnvironmentArchive(t.Context(), EnvironmentArchiveRequest{WorkspacesRoot: workspace, EnvRoot: root, ID: id, Revision: revision}); err == nil {
+				t.Fatal("expected capture failure when verify cannot be removed")
+			}
+			if _, err := os.Lstat(filepath.Join(workspace, environmentArchiveDir, id)); !os.IsNotExist(err) {
+				t.Fatalf("archive published despite verify removal failure: %v", err)
+			}
+			entries, err := os.ReadDir(filepath.Join(workspace, environmentArchiveDir))
+			if err == nil {
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), ".pending-") {
+						t.Fatalf("staging directory left behind: %s", entry.Name())
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestEnvironmentArchiveIndependentArchiveRootRoundTrip(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	workspace := t.TempDir()
+	archiveRoot := filepath.Join(t.TempDir(), "archives")
+	root := filepath.Join(workspace, "ws", "task")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEnvRootOwner(root, "workspace", "task"); err != nil {
+		t.Fatal(err)
+	}
+	source := newTestRepo(t)
+	checkout := filepath.Join(root, "worktree")
+	gitRun(t, source, "worktree", "add", "-b", "agent/indep", checkout)
+	if err := os.WriteFile(filepath.Join(checkout, "dirty.txt"), []byte("staged"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, checkout, "add", "dirty.txt")
+	if err := os.WriteFile(filepath.Join(checkout, "dirty.txt"), []byte("unstaged"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "untracked.txt"), []byte("untracked"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	status := gitRun(t, checkout, "status", "--porcelain", "--untracked-files=all")
+	revision, err := EnvironmentArchiveRevision(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("f", 64)
+	if _, err := CaptureEnvironmentArchive(t.Context(), EnvironmentArchiveRequest{
+		WorkspacesRoot: workspace, ArchiveRoot: archiveRoot, EnvRoot: root, ID: id, Profile: "test", Revision: revision,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(workspace, environmentArchiveDir)); !os.IsNotExist(err) {
+		t.Fatalf("default workspace archive dir unexpectedly created: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(archiveRoot, id, "verify")); !os.IsNotExist(err) {
+		t.Fatalf("independent archive retained verify dir: %v", err)
+	}
+	if err := VerifyEnvironmentArchiveAt(t.Context(), workspace, archiveRoot, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReclaimEnvironmentArchiveAt(t.Context(), workspace, archiveRoot, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreEnvironmentArchiveAt(t.Context(), workspace, archiveRoot, id, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	if actual := gitRun(t, checkout, "status", "--porcelain", "--untracked-files=all"); actual != status {
+		t.Fatalf("restored git state mismatch: %q != %q", actual, status)
+	}
+	entries, err := os.ReadDir(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".restore-") {
+			t.Fatalf("restore staging directory left behind: %s", entry.Name())
+		}
 	}
 }

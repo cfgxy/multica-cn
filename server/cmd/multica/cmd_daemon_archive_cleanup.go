@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/multica-ai/multica/server/internal/cli"
 	"github.com/multica-ai/multica/server/internal/daemon/execenv"
@@ -21,7 +22,7 @@ func init() {
 	flags := daemonArchiveCleanupCmd.Flags()
 	flags.Bool("dry-run", false, "Validate and report without changing archives")
 	flags.String("workspaces-root", "", "Override the workspaces root path")
-	flags.String("archive-root", "", "Override the archive directory (default: <workspaces-root>/.environment-archive)")
+	flags.String("archive-root", "", "Override the archive directory (default: MULTICA_ENVIRONMENT_ARCHIVE_DIR or <workspaces-root>/.environment-archive)")
 	flags.String("output", "table", "Output format: table or json")
 	daemonCmd.AddCommand(daemonArchiveCleanupCmd)
 }
@@ -35,26 +36,42 @@ func runDaemonArchiveCleanup(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("invalid output format %q: use table or json", output)
 	}
 	if archiveRoot == "" {
-		profile := resolveProfile(cmd)
-		var err error
-		workspacesRoot, err = resolveDiskUsageRoot(inDaemonManagedExecutionContext(), profile, workspacesRoot)
-		if err != nil {
-			return fmt.Errorf("resolve workspaces root: %w", err)
+		if envDir := strings.TrimSpace(os.Getenv("MULTICA_ENVIRONMENT_ARCHIVE_DIR")); envDir != "" && workspacesRoot == "" {
+			if !filepath.IsAbs(envDir) {
+				return fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_DIR must be absolute")
+			}
+			if info, err := os.Lstat(envDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("MULTICA_ENVIRONMENT_ARCHIVE_DIR must not be a symlink")
+			}
+			archiveRoot = envDir
+		} else {
+			profile := resolveProfile(cmd)
+			var err error
+			workspacesRoot, err = resolveDiskUsageRoot(inDaemonManagedExecutionContext(), profile, workspacesRoot)
+			if err != nil {
+				return fmt.Errorf("resolve workspaces root: %w", err)
+			}
+			archiveRoot = filepath.Join(workspacesRoot, ".environment-archive")
 		}
-		archiveRoot = filepath.Join(workspacesRoot, ".environment-archive")
-	} else if workspacesRoot == "" {
-		workspacesRoot = filepath.Dir(archiveRoot)
 	}
 	report, err := execenv.CleanupEnvironmentArchiveVerify(context.Background(), archiveRoot, dryRun)
 	if err != nil {
 		return err
 	}
+	out := cmd.OutOrStdout()
 	if output == "json" {
-		return cli.PrintJSON(os.Stdout, report)
+		if err := cli.PrintJSON(out, report); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(out, "archive cleanup root=%s dry_run=%t scanned=%d cleaned=%d unchanged=%d skipped=%d failed=%d reclaimable_bytes=%d freed_bytes=%d\n",
+			report.ArchiveRoot, report.DryRun, report.Scanned, report.Cleaned, report.Unchanged, report.Skipped, report.Failed, report.ReclaimableBytes, report.Bytes)
+		for _, action := range report.Actions {
+			fmt.Fprintf(out, "archive=%s action=%s bytes=%d reason=%s\n", action.ArchiveID, action.Action, action.Bytes, action.Reason)
+		}
 	}
-	fmt.Printf("archive cleanup root=%s dry_run=%t scanned=%d cleaned=%d bytes=%d\n", report.ArchiveRoot, report.DryRun, report.Scanned, report.Cleaned, report.Bytes)
-	for _, action := range report.Actions {
-		fmt.Printf("archive=%s action=%s bytes=%d reason=%s\n", action.ArchiveID, action.Action, action.Bytes, action.Reason)
+	if report.Failed > 0 {
+		return fmt.Errorf("archive cleanup finished with %d failure(s)", report.Failed)
 	}
 	return nil
 }
